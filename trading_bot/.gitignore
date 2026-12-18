@@ -20,3 +20,12 @@ __pycache__/
 .venv/
 venv/
 reports/
+# Bot de Kalshi: llaves, configuración y registros locales
+kalshi/kalshi_config.json
+kalshi/kalshi_real.json
+kalshi/*.key
+kalshi/*.pem
+kalshi/kalshi_real_*.csv
+kalshi/kalshi_real_estado.json*
+kalshi/DETENER.txt
+kalshi/registro_llenado.csv

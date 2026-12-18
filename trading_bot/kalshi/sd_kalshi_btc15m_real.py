@@ -15,8 +15,10 @@ Solo opera la estrategia C de la V3.1, sin cambios:
 
 Dinero:
   · 5 % del saldo REAL de Kalshi por operación (con tope por operación).
-  · Antes de comprar revisa el LIBRO DE ÓRDENES real: si el precio de verdad ya
-    no da 10¢ de ventaja, no compra (👻 = el listado mostraba un precio que no existía).
+  · TODOS los precios salen del LIBRO DE ÓRDENES real (comprar SÍ = 1 − mejor bid de NO,
+    comprar NO = 1 − mejor bid de SÍ). El listado /markets va atrasado (~18 s de mediana,
+    a veces 10¢ o más; medido el 2026-12-18): solo se usa para el ticker, el cierre y el objetivo.
+    Justo antes de comprar vuelve a leer el libro; si ya no da 10¢ de ventaja, no compra (👻).
   · Orden límite "immediate_or_cancel" (endpoint V2 de Kalshi): paga como mucho
     1¢ más que el mejor precio del libro; lo que no se llena se cancela solo.
   · Freno diario: se pausa hasta el día siguiente (00:00 CDMX) si pierde el 20 %
@@ -532,20 +534,41 @@ def kalshi_current_market():
     return best
 
 
-def book_ask(ticker, side):
-    """Precio REAL al que hoy se puede comprar, leído del libro de órdenes de Kalshi.
-    El libro solo trae compradores (bids): comprar SÍ a X = venderle a quien ofrece NO a 1 − X, y al revés.
-    Regresa [(precio, contratos), ...] del más barato al más caro."""
-    js = get(f"{KALSHI}/markets/{ticker}/orderbook", {"depth": 20}, tries=2)
+def book_levels(js):
+    """Bids del libro de Kalshi: {"SI": [(precio, contratos)...], "NO": [...]} del mejor al peor.
+    Acepta orderbook_fp (precios en dólares, como hoy) y el formato viejo en centavos."""
     ob = js.get("orderbook_fp") or js.get("orderbook") or {}
-    opp = ob.get("no_dollars" if side == "SI" else "yes_dollars") or []
-    lv = []
-    for x in opp:
-        try:
-            lv.append((round(1.0 - float(x[0]), 4), float(x[1])))
-        except (TypeError, ValueError, IndexError):
-            pass
-    return sorted(lv)
+    out = {}
+    for side, kd, kc in (("SI", "yes_dollars", "yes"), ("NO", "no_dollars", "no")):
+        raw, div = ob.get(kd), 1.0
+        if raw is None:
+            raw, div = ob.get(kc) or [], 100.0
+        lv = []
+        for x in raw:
+            try:
+                px, q = float(x[0]) / div, float(x[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if 0 < px < 1 and q > 0:
+                lv.append((round(px, 4), q))
+        out[side] = sorted(lv, reverse=True)
+    return out
+
+
+def book_read(ticker):
+    """Lee el libro REAL y saca los precios con los que decide el bot (el listado de Kalshi va atrasado
+    ~18 s de mediana y a veces 10¢ o más; medido el 2026-12-18).
+    Comprar SÍ cuesta 1 − mejor bid de NO; comprar NO cuesta 1 − mejor bid de SÍ."""
+    bids = book_levels(get(f"{KALSHI}/markets/{ticker}/orderbook", {"depth": 20}, tries=2))
+    asks = {s: sorted((round(1.0 - px, 4), q) for px, q in bids[o]) for s, o in (("SI", "NO"), ("NO", "SI"))}
+    best = lambda lv: lv[0][0] if lv else None
+    return {"ya": best(asks["SI"]), "na": best(asks["NO"]), "yb": best(bids["SI"]), "nb": best(bids["NO"]),
+            "asks": asks, "t": time.time()}
+
+
+def book_ask(ticker, side):
+    """[(precio de compra, contratos), ...] del más barato al más caro, leído del libro real."""
+    return book_read(ticker)["asks"][side]
 
 
 def kalshi_market(ticker):
@@ -1045,8 +1068,16 @@ def step(st):
                 return
     strike = p["strike"]
 
-    ya, yb, na_ = price_field(m, "yes_ask"), price_field(m, "yes_bid"), price_field(m, "no_ask")
-    if not ya or not na_ or ya <= 0 or na_ <= 0:
+    # Precios SOLO del libro de órdenes (el listado de /markets llega atrasado). Del listado solo se usa
+    # el ticker, la hora de cierre y el precio objetivo.
+    try:
+        bk = book_read(tk)
+    except Exception as e:
+        print("No pude leer el libro de órdenes:", e)
+        return
+    ya, yb, na_ = bk["ya"], bk["yb"], bk["na"]
+    if not ya or not na_:
+        LIVE_NOTE["C"] = "libro sin vendedores de un lado"
         return
     idx, srcs = index_price()
     price = srcs.get("Coinbase", idx)                    # la A sigue usando Coinbase, como en la V1
@@ -1155,7 +1186,7 @@ def step(st):
     LIVE_NOTE["C"] = ""
     go = p["tradeC"] is None and not block and p.get("triesC", 0) < MAX_TRIES
     if go:
-        # 1) Revisa el libro de órdenes: el precio del listado de Kalshi puede venir atrasado.
+        # 1) Vuelve a leer el libro justo antes de comprar: los sensores tardan segundos y el precio se mueve.
         try:
             lv = book_ask(tk, sideB)
         except Exception as e:
@@ -1166,22 +1197,29 @@ def step(st):
         ev_real = p_side - ask - fee(ask) if ask is not None else -1.0
         if go and (ask is None or ev_real < C_MIN_EDGE or not (C_PX_MIN <= ask <= C_PX_MAX)):
             go = False
-            st["ghost"] = st.get("ghost", 0) + 1
-            LIVE_NOTE["C"] = (f"el listado decía {pxB:.2f}, pero en el libro real {'no hay vendedores' if ask is None else f'cuesta {ask:.2f}'}"
-                              f" → ventaja real {ev_real * 100:.1f}¢")
-            if not p.get("ghost_msg"):
+            LIVE_NOTE["C"] = (f"el libro decía {pxB:.2f} hace unos segundos; ahora {'no hay vendedores' if ask is None else f'cuesta {ask:.2f}'}"
+                              f" → ventaja {ev_real * 100:.1f}¢")
+            if not p.get("ghost_msg"):            # una vez por ronda (antes contaba cada ciclo de 10 s)
                 p["ghost_msg"] = True
-                tg(f"👻 {MODE.upper()} · señal {('SÍ' if sideB == 'SI' else 'NO')} a {pxB:.2f}, pero en el libro real "
-                   f"{'no hay vendedores' if ask is None else f'cuesta {ask:.2f}'} (ventaja real {ev_real * 100:.1f}¢). "
+                st["ghost"] = st.get("ghost", 0) + 1
+                tg(f"👻 {MODE.upper()} · señal {('SÍ' if sideB == 'SI' else 'NO')} a {pxB:.2f}, pero al ir a comprar el libro "
+                   f"{'no tiene vendedores' if ask is None else f'cuesta {ask:.2f}'} (ventaja {ev_real * 100:.1f}¢). "
                    "No compro.", "C")
     if go:
-        p["triesC"] = p.get("triesC", 0) + 1
-        st["real_sig"] = st.get("real_sig", 0) + 1
+        # Límite: hasta 1¢ arriba del mejor precio del libro, pero nunca abajo de él (no se llenaría)
+        # y sin aceptar menos de los 10¢ de ventaja.
         lim = min(0.99, math.ceil(round((ask + REAL_SLIP) * 100, 6)) / 100.0)
-        while lim > ask and p_side - lim - fee(lim) < C_MIN_EDGE - 0.01:   # sin regalar la ventaja
+        while round(lim - 0.01, 2) >= ask - 1e-9 and p_side - lim - fee(lim) < C_MIN_EDGE:
             lim = round(lim - 0.01, 2)
         avail = sum(c for a, c in lv if a <= lim + 1e-9)
         n = int(min(stakeB // (lim + fee(lim)), avail))
+        if p_side - lim - fee(lim) < C_MIN_EDGE or n < 1:
+            go = False                              # no se gasta un intento si no se puede mandar la orden
+            LIVE_NOTE["C"] = (f"con límite {lim:.2f} la ventaja queda en {(p_side - lim - fee(lim)) * 100:.1f}¢"
+                              if n >= 1 else f"no alcanza para 1 contrato a {lim:.2f}")
+    if go:
+        p["triesC"] = p.get("triesC", 0) + 1
+        st["real_sig"] = st.get("real_sig", 0) + 1
         idx = m.get("exchange_index")
         idx = 2 if idx in (None, "") else int(idx)
         need = n * (lim + fee(lim)) + 0.05

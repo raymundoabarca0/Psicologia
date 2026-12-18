@@ -31,3 +31,10 @@ def test_correccion_no_paga_mas_del_maximo():
     libro = parse_libro(RESP)
     assert precio_limite_correcto(libro, "si", 0.50) == 0.45
     assert precio_limite_correcto(libro, "si", 0.50, max_pago=0.44) is None
+
+
+def test_formato_real_orderbook_fp():
+    # Forma real de la API (2026-12-18, KXROBOTMARS-35)
+    libro = parse_libro({"orderbook_fp": {"yes_dollars": [["0.4860", "34.00"]], "no_dollars": [["0.4680", "26.00"]]}})
+    assert precio_real_compra(libro, "si") == (0.532, 26.0)
+    assert precio_real_compra(libro, "no") == (0.514, 34.0)

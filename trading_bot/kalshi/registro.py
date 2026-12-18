@@ -35,16 +35,16 @@ COLUMNAS = ["hora_utc", "ticker", "lado", "bid_si", "bid_no", "precio_bot",
             "ms_lectura_a_envio", "se_llenaria", "faltaria_centavos"]
 
 
-def _niveles(libro: dict, lado: str) -> list[tuple[float, int]]:
+def _niveles(libro: dict, lado: str) -> list[tuple[float, float]]:
     """Niveles de bid de un lado en dólares, acepta formato en centavos o *_dollars."""
     dol = libro.get(f"{lado}_dollars")
     if dol:
-        return [(float(p), int(float(q))) for p, q in dol]
-    return [(p / 100.0, int(q)) for p, q in (libro.get(lado) or [])]
+        return [(float(p), float(q)) for p, q in dol]
+    return [(p / 100.0, float(q)) for p, q in (libro.get(lado) or [])]
 
 
 def parse_libro(resp: dict) -> dict:
-    ob = resp.get("orderbook", resp) or {}
+    ob = resp.get("orderbook_fp") or resp.get("orderbook") or resp
     return {"si": _niveles(ob, "yes"), "no": _niveles(ob, "no")}
 
 
@@ -55,21 +55,21 @@ def leer_libro(ticker: str, sesion: requests.Session | None = None) -> dict:
     return parse_libro(r.json())
 
 
-def mejor(niveles: list[tuple[float, int]]) -> tuple[float | None, int]:
+def mejor(niveles: list[tuple[float, float]]) -> tuple[float | None, float]:
     if not niveles:
         return None, 0
     p = max(x[0] for x in niveles)
     return p, sum(q for x, q in niveles if x == p)
 
 
-def precio_real_compra(libro: dict, lado: str) -> tuple[float | None, int]:
+def precio_real_compra(libro: dict, lado: str) -> tuple[float | None, float]:
     """Ask efectivo del lado a comprar = 1 − mejor bid del lado contrario."""
     contrario = "no" if lado == "si" else "si"
     p, q = mejor(libro[contrario])
     return (None, 0) if p is None else (round(1 - p, 4), q)
 
 
-def contratos_dentro_limite(libro: dict, lado: str, limite: float) -> int:
+def contratos_dentro_limite(libro: dict, lado: str, limite: float) -> float:
     contrario = "no" if lado == "si" else "si"
     return sum(q for p, q in libro[contrario] if round(1 - p, 4) <= limite + 1e-9)
 

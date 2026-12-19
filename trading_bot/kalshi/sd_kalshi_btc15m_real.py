@@ -598,9 +598,38 @@ def index_price():
         px["Bitstamp"] = float(get("https://www.bitstamp.net/api/v2/ticker/btcusd/", tries=1)["last"])
     except Exception:
         pass
+    px = sane_sources(px)
     if not px:
         px["Binance"] = float(get(f"{BINANCE}/ticker/price", {"symbol": SYMBOL})["price"])
     return statistics.median(px.values()), px
+
+
+SRC_SEEN = {}            # fuente → (último precio, cuándo cambió por última vez)
+SRC_STALE_SEC = 120      # si una fuente no cambia en 2 min, se considera congelada
+SRC_MAX_DEV = 0.0025     # o si se aleja más de 0.25 % de las demás
+
+
+def sane_sources(px):
+    """Quita fuentes congeladas o desviadas. El 2026-12-19 Coinbase devolvió 47,159.99 fijo durante 45 min
+    con BTC en ~46,800; la A tomó ese precio, calculó 98 % de probabilidad y abrió operaciones falsas."""
+    now = time.time()
+    ok = {}
+    for k, v in px.items():
+        last = SRC_SEEN.get(k)
+        if last is None or last[0] != v:
+            SRC_SEEN[k] = (v, now)
+        elif now - last[1] > SRC_STALE_SEC:
+            print(f"⚠️ {k} congelado en {v:,.2f} desde hace {now - last[1]:.0f} s: no lo uso")
+            continue
+        ok[k] = v
+    if len(ok) >= 2:
+        for k in list(ok):
+            others = [v for j, v in ok.items() if j != k]
+            ref = statistics.median(others)
+            if abs(ok[k] - ref) / ref > SRC_MAX_DEV:
+                print(f"⚠️ {k} en {ok[k]:,.2f} se aleja de las demás ({ref:,.2f}): no lo uso")
+                del ok[k]
+    return ok
 
 
 def open_price_at(t_open):

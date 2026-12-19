@@ -12,6 +12,9 @@ listado de Kalshi) y en cuanto sale la señal COMPRA YA al precio real del libro
   · Entrada: lee el libro de órdenes real en ese momento y "compra" contra él, nivel por nivel,
     sin tope de precio (como una orden a mercado). Cobra la comisión de Kalshi
     (0.07 × p × (1 − p) por contrato, redondeada hacia arriba al centavo por orden).
+  · D (nueva, 2026-12-20): solo faltando 4–8 min; probabilidad = 50 % modelo A + 50 % precio medio del
+    libro real; compra si supera el precio real del libro por 3¢ o más ya con comisión. En la columna
+    precio_listado de la D va el precio del libro (no usa el listado) y en prob_modelo la probabilidad mezclada.
   · Una operación por estrategia por ronda. Cada estrategia tiene su cuenta virtual
     (100 USD por omisión) y apuesta el 5 % de su saldo (mínimo 1 contrato).
   · Al cerrar la ronda: paga 1 USD por contrato ganado.
@@ -47,6 +50,9 @@ bot.k_post = bot.k_get = _blocked
 
 SALDO0 = float(sys.argv[sys.argv.index("--saldo") + 1]) if "--saldo" in sys.argv else 100.0
 RIESGO = 0.05
+D_MIN_LEFT, D_MAX_LEFT = 4.0, 8.0     # estrategia D: ventana donde el modelo fue un poco mejor que el libro
+D_PESO_MODELO = 0.5                  # probabilidad D = 50 % modelo A + 50 % precio medio del libro
+D_MIN_EDGE = 0.03                    # ventaja mínima sobre el precio real, ya con comisión
 F_STATE = os.path.join(AQUI, "kalshi_toma_estado.json")
 F_OPS = os.path.join(AQUI, "kalshi_toma_operaciones.csv")
 F_STOP = os.path.join(AQUI, "DETENER_TOMA.txt")
@@ -60,10 +66,15 @@ def fee_orden(n, p):
 
 
 def cargar():
-    st = {"cuentas": {"A": SALDO0, "C": SALDO0}, "pend": {}, "n": {"A": 0, "C": 0}, "w": {"A": 0, "C": 0}}
+    st = {"cuentas": {"A": SALDO0, "C": SALDO0, "D": SALDO0}, "pend": {}, "n": {"A": 0, "C": 0, "D": 0},
+          "w": {"A": 0, "C": 0, "D": 0}}
     if os.path.exists(F_STATE) and "--reiniciar" not in sys.argv:
         with open(F_STATE, encoding="utf-8") as f:
             st.update(json.load(f))
+    for k in ("A", "C", "D"):                 # estados viejos sin la D
+        st["cuentas"].setdefault(k, SALDO0)
+        st["n"].setdefault(k, 0)
+        st["w"].setdefault(k, 0)
     return st
 
 
@@ -119,6 +130,20 @@ def senal(tk, m, t, left, p):
     if (win and "C" not in p["hechas"] and ev >= bot.C_MIN_EDGE and bot.C_PX_MIN <= px <= bot.C_PX_MAX
             and fav >= bot.C_MIN_AGREE):
         out.append(("C", lado, px, ev, pmA, fav))
+    # D: solo de 4 a 8 min, probabilidad = mitad modelo A + mitad precio del LIBRO real,
+    #    compra si supera el precio real del libro por más que comisión + 3¢.
+    if D_MIN_LEFT <= left <= D_MAX_LEFT and "D" not in p["hechas"]:
+        try:
+            bk = bot.book_read(tk)
+        except Exception:
+            bk = None
+        if bk and bk["ya"] and bk["na"] and bk["yb"]:
+            mid = (bk["ya"] + bk["yb"]) / 2.0
+            pD = D_PESO_MODELO * pmA + (1 - D_PESO_MODELO) * mid
+            dy, dn = pD - bk["ya"] - bot.fee(bk["ya"]), (1 - pD) - bk["na"] - bot.fee(bk["na"])
+            ladoD, evD, pxD = ("SI", dy, bk["ya"]) if dy >= dn else ("NO", dn, bk["na"])
+            if evD >= D_MIN_EDGE:
+                out.append(("D", ladoD, pxD, evD, pD, bot.consensus(sens, ladoD)[0]))
     return out
 
 
@@ -195,7 +220,7 @@ def main():
     st = cargar()
     threading.Thread(target=bot.price_loop, daemon=True).start()
     print(f"🧪 PAPEL TOMA · A y C de la V3.1, compra al precio real del libro sin tope · "
-          f"cuentas A ${st['cuentas']['A']:.2f} / C ${st['cuentas']['C']:.2f}\n   Registro: {F_OPS}")
+          f"cuentas A ${st['cuentas']['A']:.2f} / C ${st['cuentas']['C']:.2f} / D ${st['cuentas']['D']:.2f}\n   Registro: {F_OPS}")
     while True:
         t0 = time.perf_counter()
         try:

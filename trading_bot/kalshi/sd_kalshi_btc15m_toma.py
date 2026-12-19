@@ -21,15 +21,19 @@ listado de Kalshi) y en cuanto sale la señal COMPRA YA al precio real del libro
   · NO se conecta a tu cuenta ni manda órdenes. Necesita sd_kalshi_btc15m_real.py en la misma carpeta.
 
 Registro: kalshi_toma_operaciones.csv (precio del listado vs precio pagado, comisión, resultado).
-Uso:  python sd_kalshi_btc15m_toma.py [--saldo 100] [--reiniciar]
+Uso:  python sd_kalshi_btc15m_toma.py [--saldo 100] [--reiniciar] [--sin-navegador]
+Página con los datos: se abre sola en http://localhost:8092 (se actualiza cada 10 s).
 Detener: Ctrl+C o crear DETENER_TOMA.txt.
 """
 import json
 import math
 import os
 import sys
+import csv
 import threading
 import time
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, AQUI)
@@ -216,8 +220,149 @@ def liquidar(st):
     guardar(st)
 
 
+# ═══════════════════════════ PÁGINA PARA VER LOS DATOS ═══════════════════════════
+WEB_PORT = 8092
+STATE_REF = {}
+
+
+def leer_ops():
+    if not os.path.exists(F_OPS):
+        return []
+    with open(F_OPS, encoding="utf-8", newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def resumen():
+    st = STATE_REF.get("st") or {}
+    ops = leer_ops()
+    est = {}
+    for k in ("A", "C", "D"):
+        x = [r for r in ops if r.get("estrategia") == k]
+        n = len(x)
+        pnl = sum(float(r["pnl"]) for r in x)
+        cost = sum(float(r["costo"]) for r in x)
+        pc = [(1.0 if r["gano"] == "1" else 0.0) - float(r["costo"]) / max(1, int(r["contratos"])) for r in x]
+        m = sum(pc) / n if n else 0.0
+        sd = (sum((v - m) ** 2 for v in pc) / (n - 1)) ** 0.5 if n > 1 else 0.0
+        dif = sorted(float(r["precio_pagado"]) - float(r["precio_listado"]) for r in x if r["precio_listado"])
+        curva, acc = [], 0.0
+        for r in x:
+            acc += float(r["pnl"])
+            curva.append(round(acc, 2))
+        est[k] = {"n": n, "gan": sum(r["gano"] == "1" for r in x), "pnl": round(pnl, 2),
+                  "roi": round(pnl / cost * 100, 1) if cost else 0.0, "pc": round(m * 100, 1),
+                  "err": round(1.96 * sd / n ** 0.5 * 100, 1) if n > 1 else None,
+                  "dif": round(dif[len(dif) // 2] * 100, 1) if dif else None,
+                  "saldo": (st.get("cuentas") or {}).get(k), "curva": curva}
+    abiertas = []
+    for tk, p in (st.get("pend") or {}).items():
+        for k, o in p.get("hechas", {}).items():
+            abiertas.append({"ticker": tk, "estrategia": k, "cierra": p["close"], **o})
+    return {"hora": bot.now_utc().strftime("%Y-%m-%d %H:%M:%S UTC"), "est": est,
+            "abiertas": abiertas, "ultimas": ops[-40:][::-1], "vivo": STATE_REF.get("vivo", {})}
+
+
+PAGINA = r"""<!doctype html><html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>TOMA · papel</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--tx:#1b1f24;--mut:#667085;--line:#e4e7ec;--up:#12805c;--dn:#c0362c;
+--A:#3b6fd8;--C:#b8541f;--D:#7a4fc9}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#171a21;--tx:#e6e8eb;--mut:#98a2b3;--line:#262b35;--up:#3fbf8a;--dn:#ef6b5f}}
+body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.45 system-ui,Segoe UI,Roboto,sans-serif}
+main{max-width:1100px;margin:0 auto;padding:16px}
+h1{font-size:20px;margin:0 0 2px}.mut{color:var(--mut)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin:14px 0}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px}
+.k{font-size:13px;font-weight:600;display:flex;align-items:center;gap:6px}
+.dot{width:10px;height:10px;border-radius:50%}
+.big{font-size:26px;font-weight:700;margin:6px 0 2px;font-variant-numeric:tabular-nums}
+.row{display:flex;justify-content:space-between;font-size:13px;padding:2px 0}
+.up{color:var(--up)}.dn{color:var(--dn)}
+table{width:100%;border-collapse:collapse;font-size:12.5px;font-variant-numeric:tabular-nums}
+th,td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
+th:first-child,td:first-child,th:nth-child(2),td:nth-child(2){text-align:left}
+th{color:var(--mut);font-weight:600}
+.scroll{overflow-x:auto}
+h2{font-size:15px;margin:18px 0 8px}
+svg{width:100%;height:220px;display:block}
+.note{font-size:12px;color:var(--mut);margin-top:6px}
+</style></head><body><main>
+<h1>TOMA · operaciones en papel</h1>
+<div class="mut">Compra al precio real del libro de Kalshi, con comisión. Sin dinero real. <span id="hora"></span></div>
+<div class="grid" id="tarjetas"></div>
+<div class="card"><div class="k">Ganancia acumulada (USD)</div><svg id="graf" viewBox="0 0 1000 220" preserveAspectRatio="none"></svg>
+<div class="note">Con menos de ~300 operaciones por estrategia el resultado puede ser suerte: mira el margen (±) de la ganancia por contrato.</div></div>
+<h2>Abiertas</h2><div class="card scroll"><table id="ab"></table></div>
+<h2>Últimas 40 cerradas</h2><div class="card scroll"><table id="ult"></table></div>
+</main><script>
+const COL={A:'var(--A)',C:'var(--C)',D:'var(--D)'};
+const NOM={A:'A · V3.1',C:'C · V3.1',D:'D · 4-8 min, mezcla'};
+const f=(v,d=2)=>v==null?'—':(+v).toFixed(d);
+const sg=v=>v==null?'':(v>0?'up':v<0?'dn':'');
+async function load(){
+ let j; try{j=await (await fetch('/api')).json()}catch(e){return}
+ document.getElementById('hora').textContent='· actualizado '+j.hora;
+ document.getElementById('tarjetas').innerHTML=Object.entries(j.est).map(([k,e])=>`
+ <div class="card"><div class="k"><span class="dot" style="background:${COL[k]}"></span>${NOM[k]}</div>
+ <div class="big ${sg(e.pnl)}">${e.pnl>0?'+':''}${f(e.pnl)} USD</div>
+ <div class="row"><span class="mut">Operaciones</span><span>${e.n} · ${e.n?Math.round(e.gan/e.n*100):0}% ganadas</span></div>
+ <div class="row"><span class="mut">Por contrato</span><span class="${sg(e.pc)}">${e.pc>0?'+':''}${f(e.pc,1)}¢ ${e.err!=null?'±'+f(e.err,0)+'¢':''}</span></div>
+ <div class="row"><span class="mut">Sobre lo invertido</span><span class="${sg(e.roi)}">${f(e.roi,1)}%</span></div>
+ <div class="row"><span class="mut">Pagó vs listado (mediana)</span><span>${e.dif==null?'—':(e.dif>0?'+':'')+f(e.dif,1)+'¢'}</span></div>
+ <div class="row"><span class="mut">Saldo virtual</span><span>${f(e.saldo)} USD</span></div></div>`).join('');
+ // gráfica
+ const cs=Object.entries(j.est).filter(([k,e])=>e.curva.length);
+ let all=[0];cs.forEach(([k,e])=>all.push(...e.curva));
+ const mx=Math.max(...all),mn=Math.min(...all),r=(mx-mn)||1,L=Math.max(2,...cs.map(([k,e])=>e.curva.length));
+ const y=v=>210-(v-mn)/r*200;
+ let s=`<line x1="0" x2="1000" y1="${y(0)}" y2="${y(0)}" stroke="var(--line)" stroke-width="1.5"/>`;
+ cs.forEach(([k,e])=>{s+=`<polyline fill="none" stroke="${COL[k]}" stroke-width="2.5" vector-effect="non-scaling-stroke" points="${[0,...e.curva].map((v,i)=>(i/(L)*1000).toFixed(1)+','+y(v).toFixed(1)).join(' ')}"/>`});
+ document.getElementById('graf').innerHTML=s;
+ const H=['Ronda','Estr.','Lado','Faltan','Prob.','Listado','Pagado','Contr.','Costo','Ventaja real'];
+ document.getElementById('ab').innerHTML='<tr>'+H.map(h=>`<th>${h}</th>`).join('')+'</tr>'+(j.abiertas.length?j.abiertas.map(o=>`<tr><td>${o.ticker.slice(-12)}</td><td>${o.estrategia}</td><td>${o.lado}</td><td>${o.faltan_min}</td><td>${f(o.prob_modelo,2)}</td><td>${f(o.precio_listado,2)}</td><td>${f(o.precio_pagado,3)}</td><td>${o.contratos}</td><td>${f(o.costo)}</td><td class="${sg(o.ventaja_real)}">${f(o.ventaja_real*100,1)}¢</td></tr>`).join(''):'<tr><td colspan="10" class="mut">Ninguna</td></tr>');
+ const H2=['Ronda','Estr.','Lado','Listado','Pagado','Contr.','Resultado','P&L','Saldo'];
+ document.getElementById('ult').innerHTML='<tr>'+H2.map(h=>`<th>${h}</th>`).join('')+'</tr>'+(j.ultimas.length?j.ultimas.map(o=>`<tr><td>${o.ticker.slice(-12)}</td><td>${o.estrategia}</td><td>${o.lado}</td><td>${f(o.precio_listado,2)}</td><td>${f(o.precio_pagado,3)}</td><td>${o.contratos}</td><td>${o.gano=='1'?'✅ ganó':'❌ perdió'}</td><td class="${sg(+o.pnl)}">${+o.pnl>0?'+':''}${f(o.pnl)}</td><td>${f(o.saldo)}</td></tr>`).join(''):'<tr><td colspan="9" class="mut">Todavía no hay operaciones cerradas</td></tr>');
+}
+load();setInterval(load,10000);
+</script></body></html>"""
+
+
+class Web(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.startswith("/api"):
+            body, ct = json.dumps(resumen()).encode(), "application/json"
+        else:
+            body, ct = PAGINA.encode(), "text/html; charset=utf-8"
+        self.send_response(200)
+        self.send_header("Content-Type", ct)
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+
+def iniciar_pagina():
+    try:
+        srv = ThreadingHTTPServer(("127.0.0.1", WEB_PORT), Web)
+    except OSError as e:
+        print(f"No pude abrir la página en el puerto {WEB_PORT}: {e}")
+        return
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://localhost:{WEB_PORT}"
+    print(f"🌐 Página de datos: {url}")
+    if "--sin-navegador" not in sys.argv:
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+
+
 def main():
     st = cargar()
+    STATE_REF["st"] = st
+    iniciar_pagina()
     threading.Thread(target=bot.price_loop, daemon=True).start()
     print(f"🧪 PAPEL TOMA · A y C de la V3.1, compra al precio real del libro sin tope · "
           f"cuentas A ${st['cuentas']['A']:.2f} / C ${st['cuentas']['C']:.2f} / D ${st['cuentas']['D']:.2f}\n   Registro: {F_OPS}")

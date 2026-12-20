@@ -2,26 +2,33 @@
 """
 SD Kalshi BTC 15M — PANEL EN VIVO (solo lectura: no manda órdenes, no toca tu cuenta).
 
-Página con estilo neón que se abre sola en http://localhost:8093 y se actualiza cada 2 s:
-  · Ronda actual: objetivo, BTC ahora, distancia y cuenta regresiva, con gráfica de BTC en la ronda.
-  · Libro de Kalshi REAL: precio de compra de SÍ/NO (1 − mejor bid contrario), spread y contratos de cada lado.
-  · Probabilidades: mercado (libro) · tu modelo · mezcla 50/50 y ventaja real después de comisión.
-  · Indicadores: RSI 1m y 5m, EMA 9/21/50, momentum, volatilidad, ballenas, flujo, derivados, zonas.
-  · Señal unificada (reglas de la estrategia D del TOMA):
-        ENTRAR  → faltan 4–8 min y la mezcla supera el precio real del libro por ≥ 3¢ con comisión.
-        ESPERAR → fuera de esa ventana o sin ventaja.
-        ENTRADA VENCIDA → hubo señal pero el precio real ya subió por encima del límite.
-        NO OPERAR → faltan menos de 2 min.
-  · Historial de la D si tienes corriendo el TOMA en la misma carpeta (kalshi_toma_operaciones.csv).
+Se abre solo en http://localhost:8093 y se actualiza cada 2 s. Muestra:
+  · DIRECCIÓN: hacia dónde es más probable que cierre BTC (SUBE / BAJA) y con qué probabilidad
+    (mitad precio real del libro de Kalshi + mitad tu modelo).
+  · COMBOS: 4 grupos de mediciones; cada uno vota ▲ / ▼ y se ve cuántos coinciden.
+        Tendencia (EMA 9/21/50 · momentum 15m · BTC vs objetivo)
+        Impulso   (momentum 5m · compras agresivas 5m · RSI 1m)
+        Dinero    (flujo de la ronda · ballenas Binance · apuestas grandes en Kalshi)
+        Mercado   (probabilidad de Kalshi subiendo/bajando · libro SÍ vs NO · modelo vs mercado)
+  · GRÁFICA tipo Kalshi (línea, sin velas) de TODA la ronda (15 min) o de la última hora, con:
+        ● ballenas de Binance (≥ 3 BTC; verde compra, rojo vende)
+        ▼ FAKE DOWN: bajó del objetivo o barrió un mínimo y regresó en el mismo minuto/siguiente
+        ▲ FAKE UP:   lo mismo hacia arriba
+  · Gráfica de la probabilidad de Kalshi en la ronda con las apuestas grandes (≥ 2,000 USD) marcadas.
 
-Nada de esto es una ventaja probada: es para VER los datos. La D se está midiendo en el TOMA.
+  · ENTRADA estilo scalping a favor de la tendencia: no persigue el precio; espera un REBOTE en contra
+    y avisa cuando el rebote termina y el precio retoma la tendencia (con el precio del libro y la ventaja).
+  · Zonas de LIQUIDACIÓN ESTIMADAS (imanes): donde quedarían los stops forzados de apalancados a 25x/50x/100x
+    según el volumen de las últimas 4 horas. Es una estimación: los datos reales de futuros de Binance
+    están bloqueados desde los servidores de EE. UU.
+  · Cono de rango probable al cierre (1σ y 2σ), EMA 21 de 1 min, máximo y mínimo de la ronda, cruz al pasar el dedo.
+
+Nada de esto es una ventaja probada: es para VER el mercado. Los umbrales del rebote no están validados.
 Necesita sd_kalshi_btc15m_real.py en la misma carpeta.
 
 Uso:  python sd_kalshi_panel.py            (solo en esta compu)
       python sd_kalshi_panel.py --red      (también desde tu celular en la misma red wifi: http://IP-DE-TU-PC:8093)
-      python sd_kalshi_panel.py --telegram (además avisa por Telegram cuando aparezca ENTRAR)
 """
-import csv
 import json
 import math
 import os
@@ -49,12 +56,16 @@ def _blocked(*a, **k):
 bot.k_post = bot.k_get = _blocked
 
 PORT = 8093
-D_MIN_LEFT, D_MAX_LEFT, D_MIN_EDGE, D_PESO = 4.0, 8.0, 0.03, 0.5
-F_TOMA = os.path.join(AQUI, "kalshi_toma_operaciones.csv")
-V = {"estado": "Iniciando…"}               # lo que ve la página
-LENTO = {"t": 0.0}                          # datos que se recalculan cada ~10 s
-SERIE = {"tk": None, "pts": []}             # BTC durante la ronda
-SEN = {"tk": None, "lado": None, "lim": None, "t": None, "aviso": False}
+BALLENA_BTC = 3.0           # operación de Binance ≥ 3 BTC
+BALLENA_KALSHI_USD = 2000   # apuesta en Kalshi ≥ 2,000 USD
+PESO_MODELO = 0.5           # probabilidad mostrada = 50 % libro de Kalshi + 50 % tu modelo
+
+V = {"estado": "Iniciando…"}
+R = {"tk": None}            # datos de la ronda actual
+LENTO = {"t": 0.0, "tk_t": 0.0}
+REB_MIN = 0.8      # rebote mínimo en contra de la tendencia, en σ de 1 min
+REB_GIRO = 0.4     # cuánto debe retomar la tendencia desde el extremo del rebote, en σ
+ENT_VIGENCIA = 90  # segundos que dura vigente un aviso de entrada
 
 
 def rsi(c, n=14):
@@ -72,11 +83,207 @@ def rsi(c, n=14):
     return 100.0 if l_ == 0 else 100 - 100 / (1 + g / l_)
 
 
-def libro_completo(tk):
-    js = bot.get(f"{bot.KALSHI}/markets/{tk}/orderbook", {"depth": 10}, tries=2)
-    lv = bot.book_levels(js)
-    q_si, q_no = sum(q for _, q in lv["SI"]), sum(q for _, q in lv["NO"])
-    return lv, q_si, q_no
+def sgn(x, th):
+    return 1 if x > th else -1 if x < -th else 0
+
+
+# ───────────────────────────── datos de la ronda ─────────────────────────────
+def nueva_ronda(m):
+    t_close = bot.parse_ts(m["close_time"])
+    t_open = bot.parse_ts(m.get("open_time")) or (t_close - bot.dt.timedelta(minutes=15))
+    R.clear()
+    R.update({"tk": m["ticker"], "open": t_open.timestamp(), "close": t_close.timestamp(),
+              "strike": bot.fnum(m.get("floor_strike")), "btc": [], "prob": [], "ballenas": [], "kalshi_big": [],
+              "agg_last": None, "entrada": None, "entradas": [], "k_last_ts": int(t_open.timestamp()), "k_seen": set(), "k_yes": 0.0, "k_no": 0.0})
+    # probabilidad de Kalshi minuto a minuto desde que abrió la ronda
+    try:
+        js = bot.get(f"{bot.KALSHI}/series/{bot.SERIES}/markets/{m['ticker']}/candlesticks",
+                     {"start_ts": int(R["open"]), "end_ts": int(time.time()), "period_interval": 1}, tries=2)
+        for c in js.get("candlesticks", []):
+            p = bot.fnum((c.get("price") or {}).get("close_dollars"))
+            if p is None:
+                yb = bot.fnum((c.get("yes_bid") or {}).get("close_dollars"))
+                ya = bot.fnum((c.get("yes_ask") or {}).get("close_dollars"))
+                p = (ya + yb) / 2 if ya and yb else None
+            if p is not None:
+                R["prob"].append([int(c["end_period_ts"]), round(p, 4)])
+    except Exception as e:
+        print("Sin historial de Kalshi:", e)
+
+
+def ballenas_binance():
+    """Operaciones grandes de Binance spot desde que abrió la ronda."""
+    for _ in range(8):
+        p = {"symbol": bot.SYMBOL, "limit": 1000}
+        if R["agg_last"] is None:
+            p["startTime"] = int(max(R["open"], time.time() - 3000) * 1000)
+        else:
+            p["fromId"] = R["agg_last"] + 1
+        tr = bot.get(f"{bot.BINANCE}/aggTrades", p, tries=1)
+        if not tr:
+            return
+        R["agg_last"] = tr[-1]["a"]
+        for x in tr:
+            q = float(x["q"])
+            if q >= BALLENA_BTC:
+                R["ballenas"].append({"t": x["T"] / 1000, "q": round(q, 2), "px": float(x["p"]),
+                                      "lado": "vende" if x["m"] else "compra"})
+        if len(tr) < 1000:
+            return
+
+
+def ballenas_kalshi():
+    """Apuestas grandes en el mercado de Kalshi de esta ronda (lado SÍ = apuesta a que sube)."""
+    cursor, pages = None, 0
+    nuevas = []
+    while pages < 3:
+        p = {"ticker": R["tk"], "limit": 1000, "min_ts": R["k_last_ts"]}
+        if cursor:
+            p["cursor"] = cursor
+        js = bot.get(f"{bot.KALSHI}/markets/trades", p, tries=1)
+        for x in js.get("trades", []):
+            if x["trade_id"] in R["k_seen"]:
+                continue
+            R["k_seen"].add(x["trade_id"])
+            n = float(x.get("count_fp") or x.get("count") or 0)
+            lado = x.get("taker_side") or x.get("taker_outcome_side")
+            px = bot.fnum(x.get("yes_price_dollars")) if lado == "yes" else bot.fnum(x.get("no_price_dollars"))
+            usd = n * (px or 0)
+            t = bot.parse_ts(x["created_time"]).timestamp()
+            if lado == "yes":
+                R["k_yes"] += usd
+            else:
+                R["k_no"] += usd
+            if usd >= BALLENA_KALSHI_USD:
+                nuevas.append({"t": t, "usd": round(usd), "lado": "SÍ" if lado == "yes" else "NO",
+                               "p": bot.fnum(x.get("yes_price_dollars"))})
+        cursor = js.get("cursor")
+        pages += 1
+        if not cursor:
+            break
+    if nuevas:
+        R["kalshi_big"].extend(nuevas)
+        R["k_last_ts"] = int(max(x["t"] for x in nuevas)) - 1
+
+
+def detectar_fakes(velas, strike, sigma):
+    """Velas de 1 min [t, apertura, máx, mín, cierre] de la ronda → fake downs / fake ups."""
+    tol = max(5.0, 0.15 * sigma)
+    ev = []
+    for i, (t, o, h, l_, c) in enumerate(velas):
+        # 1) mecha que rompe el objetivo y cierra del otro lado
+        if min(o, c) > strike and l_ < strike - tol:
+            ev.append({"t": t + 30, "px": l_, "tipo": "FAKE DOWN", "d": f"bajó a {l_:,.0f} bajo el objetivo y regresó"})
+        if max(o, c) < strike and h > strike + tol:
+            ev.append({"t": t + 30, "px": h, "tipo": "FAKE UP", "d": f"subió a {h:,.0f} sobre el objetivo y regresó"})
+        # 2) cierre que cruza el objetivo y el siguiente lo recupera
+        if 0 < i < len(velas) - 1:
+            pc, nc = velas[i - 1][4], velas[i + 1][4]
+            if pc > strike and c < strike - tol and nc > strike:
+                ev.append({"t": t + 30, "px": c, "tipo": "FAKE DOWN", "d": "cerró bajo el objetivo y al minuto regresó"})
+            if pc < strike and c > strike + tol and nc < strike:
+                ev.append({"t": t + 30, "px": c, "tipo": "FAKE UP", "d": "cerró sobre el objetivo y al minuto regresó"})
+        # 3) barrida: rompe el mínimo/máximo de los 5 min anteriores y cierra adentro
+        if i >= 5:
+            lo5 = min(v[3] for v in velas[i - 5:i])
+            hi5 = max(v[2] for v in velas[i - 5:i])
+            if l_ < lo5 - tol and c > lo5:
+                ev.append({"t": t + 30, "px": l_, "tipo": "FAKE DOWN", "d": f"barrió el mínimo de 5 min ({lo5:,.0f}) y regresó"})
+            if h > hi5 + tol and c < hi5:
+                ev.append({"t": t + 30, "px": h, "tipo": "FAKE UP", "d": f"barrió el máximo de 5 min ({hi5:,.0f}) y regresó"})
+    out, last = [], {}
+    for e in sorted(ev, key=lambda x: x["t"]):          # uno por tipo por minuto
+        if last.get(e["tipo"]) == e["t"]:
+            continue
+        last[e["tipo"]] = e["t"]
+        out.append(e)
+    return out
+
+
+def mapa_liquidaciones(k, precio, paso=25.0):
+    """ESTIMACIÓN: cada vela de 1 min de las últimas 4 h abre posiciones apalancadas a 100x/50x/25x.
+    Los largos se liquidan ~1/L debajo y los cortos ~1/L arriba. Si el precio ya pasó por ese nivel,
+    se cuentan como liquidados. Devuelve las zonas más cargadas arriba y abajo del precio."""
+    hi = [float(x[2]) for x in k]
+    lo = [float(x[3]) for x in k]
+    n = len(k)
+    suf_hi, suf_lo = [0.0] * n, [0.0] * n
+    mh, ml = precio, precio
+    for i in range(n - 1, -1, -1):
+        suf_hi[i], suf_lo[i] = mh, ml
+        mh, ml = max(mh, hi[i]), min(ml, lo[i])
+    zonas = {}
+    for i, x in enumerate(k):
+        c, vol = float(x[4]), float(x[5])
+        for lev, w in ((100, 0.5), (50, 0.3), (25, 0.2)):
+            pl, ps = c * (1 - 1 / lev), c * (1 + 1 / lev)
+            if suf_lo[i] > pl:
+                key = ("largos", round(pl / paso) * paso)
+                zonas[key] = zonas.get(key, 0.0) + vol * w
+            if suf_hi[i] < ps:
+                key = ("cortos", round(ps / paso) * paso)
+                zonas[key] = zonas.get(key, 0.0) + vol * w
+    arriba = sorted([(px, v) for (lado, px), v in zonas.items() if lado == "cortos" and px > precio], key=lambda z: -z[1])[:4]
+    abajo = sorted([(px, v) for (lado, px), v in zonas.items() if lado == "largos" and px < precio], key=lambda z: -z[1])[:4]
+    tot = max([v for _, v in arriba + abajo] or [1.0])
+    out = [{"px": px, "btc": round(v), "fuerza": round(v / tot, 2), "lado": "cortos"} for px, v in arriba]
+    out += [{"px": px, "btc": round(v), "fuerza": round(v / tot, 2), "lado": "largos"} for px, v in abajo]
+    return sorted(out, key=lambda z: abs(z["px"] - precio))
+
+
+def ema_serie(c, n):
+    out, e, a = [], None, 2 / (n + 1)
+    for v in c:
+        e = v if e is None else a * v + (1 - a) * e
+        out.append(e)
+    return out
+
+
+def senal_rebote(tdir, velas, idx, sigma, left, now):
+    """Scalping a favor de la tendencia: no perseguir; esperar el rebote en contra y entrar cuando se acaba."""
+    ult = [v for v in velas if v[0] >= now - 660][-10:]
+    if tdir == 0 or len(ult) < 4:
+        R["entrada"] = None
+        return {"e": "SIN TENDENCIA", "c": "mut", "d": "Los combos de tendencia no coinciden. No hay a favor de qué entrar."}
+    s = tdir
+    # extremo a favor de la tendencia y el rebote posterior
+    if s < 0:
+        j = min(range(len(ult)), key=lambda i: ult[i][3])
+        ext = ult[j][3]
+        reb = max([v[2] for v in ult[j:]] + [idx])
+        tam, vuelta, lejos_ext = (reb - ext) / sigma, (reb - idx) / sigma, (idx - ext) / sigma
+    else:
+        j = max(range(len(ult)), key=lambda i: ult[i][2])
+        ext = ult[j][2]
+        reb = min([v[3] for v in ult[j:]] + [idx])
+        tam, vuelta, lejos_ext = (ext - reb) / sigma, (idx - reb) / sigma, (ext - idx) / sigma
+    dirw = "BAJA" if s < 0 else "SUBE"
+    lado = "NO" if s < 0 else "SÍ"
+    ent = R.get("entrada")
+    if ent and ent["dir"] == s:
+        edad = now - ent["t"]
+        if (s < 0 and idx <= ent["ext"]) or (s > 0 and idx >= ent["ext"]):
+            R["entrada"] = None
+            return {"e": "ENTRADA VENCIDA", "c": "mut", "d": f"El precio ya llegó al extremo ({ent['ext']:,.0f}). Ya no compres; espera otro rebote."}
+        if edad <= ENT_VIGENCIA:
+            return {"e": f"ENTRAR · {dirw}", "c": "gr" if s > 0 else "rd", "lado": lado, "vig": ENT_VIGENCIA - edad,
+                    "d": f"Terminó el rebote ({ent['tam']:.1f}σ) y retoma la tendencia. Compra {lado} solo si el precio del libro tiene ventaja."}
+        R["entrada"] = None
+    if left < 3 or left > 11:
+        return {"e": "FUERA DE VENTANA", "c": "mut", "d": f"Tendencia {dirw}. Solo se busca entrada con 3 a 11 min para el cierre."}
+    if tam < REB_MIN:
+        if lejos_ext < 0.4:
+            return {"e": f"NO PERSIGAS · {dirw}", "c": "yl", "d": f"Tendencia {dirw} pero el precio está en el extremo ({ext:,.0f}). Espera un rebote de ≥{REB_MIN}σ (~{REB_MIN * sigma:,.0f} USD)."}
+        return {"e": f"ESPERA REBOTE · {dirw}", "c": "yl", "d": f"Rebote de {tam:.1f}σ, todavía chico. Falta llegar a {REB_MIN}σ (~{REB_MIN * sigma:,.0f} USD desde {ext:,.0f})."}
+    if tam > 3.0:
+        R["entrada"] = None
+        return {"e": "REBOTE MUY FUERTE", "c": "mut", "d": f"El rebote ({tam:.1f}σ) ya parece un giro. No entres a favor de la tendencia vieja."}
+    if vuelta < REB_GIRO:
+        return {"e": f"REBOTE EN CURSO · {dirw}", "c": "yl", "d": f"Rebote de {tam:.1f}σ hasta {reb:,.0f}. Prepárate: entra cuando regrese ~{REB_GIRO * sigma:,.0f} USD a favor."}
+    R["entrada"] = {"t": now, "dir": s, "ext": ext, "tam": tam, "px": idx}
+    R["entradas"].append({"t": now, "px": idx, "dir": s})
+    return {"e": f"ENTRAR · {dirw}", "c": "gr" if s > 0 else "rd", "lado": lado, "vig": ENT_VIGENCIA,
+            "d": f"Terminó el rebote ({tam:.1f}σ) y retoma la tendencia. Compra {lado} solo si el precio del libro tiene ventaja."}
 
 
 def datos_lentos(tk, idx, strike, price):
@@ -87,16 +294,25 @@ def datos_lentos(tk, idx, strike, price):
         pass
     der = bot.derivs()
     lv = bot.levels(idx, md["sigma"])
-    sens, scoreB = bot.build_sensors(md, der, bot.zone_sensor(idx, strike, lv))
-    k = bot.get(f"{bot.BINANCE}/klines", {"symbol": bot.SYMBOL, "interval": "1m", "limit": 150})
+    sens, _ = bot.build_sensors(md, der, bot.zone_sensor(idx, strike, lv))
+    k = bot.get(f"{bot.BINANCE}/klines", {"symbol": bot.SYMBOL, "interval": "1m", "limit": 240})
     c1 = [float(x[4]) for x in k]
-    c5 = c1[4::5] if len(c1) >= 75 else c1
+    liq = mapa_liquidaciones(k, idx)
     try:
-        velas = bot.chart_candles()
+        velas = bot.chart_candles()             # Coinbase 1 min, USD: [t, apertura, máx, mín, cierre]
     except Exception:
         velas = []
-    LENTO.update({"t": time.time(), "md": md, "sens": sens, "rsi1": rsi(c1), "rsi5": rsi(c5[-60:]),
-                  "velas": velas[-45:]})
+    try:
+        ballenas_binance()
+    except Exception as e:
+        print("Ballenas Binance no disponibles:", e)
+    if time.time() - LENTO["tk_t"] > 20:        # Kalshi limita las peticiones
+        LENTO["tk_t"] = time.time()
+        try:
+            ballenas_kalshi()
+        except Exception as e:
+            print("Operaciones de Kalshi no disponibles:", str(e)[:90])
+    LENTO.update({"t": time.time(), "md": md, "sens": sens, "rsi1": rsi(c1), "velas": velas, "liq": liq})
 
 
 def ciclo():
@@ -104,102 +320,111 @@ def ciclo():
     if not m:
         V.update({"estado": "Sin ronda abierta en Kalshi"})
         return
-    tk = m["ticker"]
-    t = bot.now_utc()
-    t_close = bot.parse_ts(m["close_time"])
-    left = (t_close - t).total_seconds() / 60.0
-    strike = bot.fnum(m.get("floor_strike"))
-    if not strike:
-        V.update({"estado": "Esperando el objetivo de la ronda"})
-        return
+    if R.get("tk") != m["ticker"]:
+        nueva_ronda(m)
+        LENTO["t"] = 0.0
+    if not R["strike"]:
+        R["strike"] = bot.fnum(m.get("floor_strike"))
+        if not R["strike"]:
+            V.update({"estado": "Esperando el objetivo de la ronda"})
+            return
+    tk, strike = R["tk"], R["strike"]
+    now = time.time()
+    left = (R["close"] - now) / 60.0
     idx, srcs = bot.index_price()
     price = srcs.get("Coinbase", idx)
-    if SERIE["tk"] != tk:
-        SERIE.update({"tk": tk, "pts": []})
-        SEN.update({"tk": tk, "lado": None, "lim": None, "t": None, "aviso": False})
-        LENTO["t"] = 0.0
-    SERIE["pts"].append([round(time.time()), round(idx, 2)])
-    SERIE["pts"] = SERIE["pts"][-600:]
-    if time.time() - LENTO["t"] > 10:
+    if now - LENTO["t"] > 8:
         datos_lentos(tk, idx, strike, price)
     md, sens = LENTO["md"], LENTO["sens"]
 
-    lv, q_si, q_no = libro_completo(tk)
+    # libro real de Kalshi
+    lv = bot.book_levels(bot.get(f"{bot.KALSHI}/markets/{tk}/orderbook", {"depth": 10}, tries=2))
     yb = lv["SI"][0][0] if lv["SI"] else None
     nb = lv["NO"][0][0] if lv["NO"] else None
     ya = round(1 - nb, 4) if nb is not None else None
-    na = round(1 - yb, 4) if yb is not None else None
-    mid = (ya + yb) / 2 if ya and yb else None
+    mid = (ya + yb) / 2 if ya is not None and yb is not None else None
+    q_si, q_no = sum(q for _, q in lv["SI"]), sum(q for _, q in lv["NO"])
+
+    R["btc"].append([round(now, 1), round(idx, 2)])
+    R["btc"] = R["btc"][-900:]
+    if mid is not None:
+        R["prob"].append([int(now), round(mid, 4)])
+        R["prob"] = R["prob"][-1200:]
 
     pm = bot.model_prob(price, strike, left, md["sigma"], md["scoreA"])
-    pmix = D_PESO * pm + (1 - D_PESO) * mid if mid is not None else None
-    ev_y = pmix - ya - bot.fee(ya) if pmix is not None and ya else None
-    ev_n = (1 - pmix) - na - bot.fee(na) if pmix is not None and na else None
-    lado = None
-    if ev_y is not None and ev_n is not None:
-        lado = "SI" if ev_y >= ev_n else "NO"
-    ev = (ev_y if lado == "SI" else ev_n) if lado else None
-    px = (ya if lado == "SI" else na) if lado else None
-    fav, con = bot.consensus(sens, lado) if lado else (0, 0)
+    p = PESO_MODELO * pm + (1 - PESO_MODELO) * mid if mid is not None else pm
 
-    # ── señal unificada ──
-    if left < bot.MIN_LEFT:
-        estado, razon = "NO OPERAR", "faltan menos de 2 min"
-    elif SEN["lado"]:
-        pxs = ya if SEN["lado"] == "SI" else na
-        if pxs is not None and pxs > SEN["lim"] + 1e-9:
-            estado, razon = "ENTRADA VENCIDA", f"el precio real subió a {pxs:.2f} (límite {SEN['lim']:.2f})"
-        else:
-            estado, razon = "ENTRAR", f"{'SÍ' if SEN['lado'] == 'SI' else 'NO'} hasta {SEN['lim']:.2f}"
-    elif D_MIN_LEFT <= left <= D_MAX_LEFT and ev is not None and ev >= D_MIN_EDGE:
-        lim = round(min(0.99, px + 0.01), 2)
-        SEN.update({"lado": lado, "lim": lim, "t": t.isoformat()})
-        estado, razon = "ENTRAR", f"{'SÍ' if lado == 'SI' else 'NO'} hasta {lim:.2f}"
-    elif not (D_MIN_LEFT <= left <= D_MAX_LEFT):
-        estado, razon = "ESPERAR", ("la ventana abre faltando 8 min" if left > D_MAX_LEFT else "ventana cerrada")
-    else:
-        estado, razon = "ESPERAR", f"ventaja {ev * 100:+.1f}¢ (necesita +{D_MIN_EDGE * 100:.0f}¢)" if ev is not None else "sin libro"
-    if estado == "ENTRAR" and "--telegram" in sys.argv and not SEN["aviso"]:
-        SEN["aviso"] = True
-        bot.tg(f"📟 PANEL · ENTRAR {razon} · ronda {bot.hhmm(t_close)} · faltan {left:.1f} min\n"
-               f"Mezcla {pmix * 100:.0f}% · ventaja {ev * 100:+.1f}¢ · sensores {fav}/5 (sin ventaja probada)")
+    # ── combos ──
+    e9, e21, e50 = md["ema"]
+    ema_v = 1 if e9 > e21 > e50 else -1 if e9 < e21 < e50 else 0
+    r1 = LENTO["rsi1"]
+    pr = [x[1] for x in R["prob"] if x[0] >= now - 180]
+    dprob = (pr[-1] - pr[0]) if len(pr) >= 2 else 0.0
+    wb = sum(x["q"] for x in R["ballenas"] if x["lado"] == "compra")
+    ws = sum(x["q"] for x in R["ballenas"] if x["lado"] == "vende")
+    kt = R["k_yes"] + R["k_no"]
+    flujo = sens["flujo"]["v"]
+    combos = [
+        {"n": "Tendencia", "m": [
+            ("EMA 9/21/50", ema_v, "alineadas al alza" if ema_v > 0 else "alineadas a la baja" if ema_v < 0 else "cruzadas"),
+            ("Momentum 15 min", sgn(md["mom15"], 0.3), f"{md['mom15']:+.2f} σ"),
+            ("BTC vs objetivo", sgn(idx - strike, 0.1 * md["sigma"]), f"{idx - strike:+,.0f} USD")]},
+        {"n": "Impulso", "m": [
+            ("Momentum 5 min", sgn(md["mom5"], 0.3), f"{md['mom5']:+.2f} σ"),
+            ("Compras agresivas 5 min", sgn(md["buy_pct"] - 50, 5), f"{md['buy_pct']:.0f} %"),
+            ("RSI 1 min", sgn((r1 or 50) - 50, 5), f"{r1:.0f}" if r1 is not None else "—")]},
+        {"n": "Dinero", "m": [
+            ("Flujo de la ronda (Binance)", sgn(flujo, 0.15), f"{flujo:+.2f}"),
+            ("Ballenas Binance", sgn(wb - ws, 1.5), f"compran {wb:.0f} · venden {ws:.0f} BTC"),
+            ("Apuestas en Kalshi", sgn((R["k_yes"] - R["k_no"]) / kt if kt else 0, 0.1),
+             f"SÍ ${R['k_yes']:,.0f} · NO ${R['k_no']:,.0f}")]},
+        {"n": "Mercado", "m": [
+            ("Probabilidad Kalshi 3 min", sgn(dprob, 0.03), f"{dprob * 100:+.0f} pts"),
+            ("Libro SÍ vs NO", sgn((q_si - q_no) / (q_si + q_no) if q_si + q_no else 0, 0.15),
+             f"SÍ {q_si:,.0f} · NO {q_no:,.0f}"),
+            ("Tu modelo vs mercado", sgn(pm - (mid or pm), 0.03), f"{pm * 100:.0f}% vs {(mid or 0) * 100:.0f}%")]},
+    ]
+    for c in combos:
+        s = sum(v for _, v, _ in c["m"])
+        c["v"] = 1 if s >= 2 else -1 if s <= -2 else 0
+        c["txt"] = f"{sum(v > 0 for _, v, _ in c['m'])}▲ {sum(v < 0 for _, v, _ in c['m'])}▼"
+        c["m"] = [{"n": n, "v": v, "d": d} for n, v, d in c["m"]]
+    up_c = sum(c["v"] > 0 for c in combos)
+    dn_c = sum(c["v"] < 0 for c in combos)
 
-    s_list = [{"k": k, "n": x["n"], "v": round(x["v"], 3), "d": x["d"], "info": bool(x.get("info"))} for k, x in sens.items()]
-    mom5 = md["mom5"]
-    giro = None
-    if abs(mom5) > 1.2 and math.copysign(1, mom5) != math.copysign(1, md["trend"] or 1e-9):
-        giro = "↑ posible giro al alza" if mom5 > 0 else "↓ posible giro a la baja"
+    velas = [v for v in LENTO["velas"] if v[0] >= R["open"] - 60]
+    fakes = detectar_fakes([v for v in velas if v[0] >= R["open"]], strike, md["sigma"])
+    tdir = combos[0]["v"] or (ema_v if ema_v == sgn(md["mom15"], 0.3) else 0)
+    sen = senal_rebote(tdir, velas, idx, md["sigma"], left, now)
+    p_lado = (1 - p) if tdir < 0 else p
+    ask = (round(1 - yb, 4) if yb is not None else None) if tdir < 0 else ya
+    if ask is not None and tdir != 0:
+        sen["ask"], sen["justo"] = ask, round(p_lado, 3)
+        sen["ventaja"] = round(p_lado - ask - bot.fee(ask), 3)
+    liq = LENTO["liq"]
+    obj_liq = next((z for z in liq if (z["px"] - idx) * tdir > 0), None) if tdir else None
+    if obj_liq:
+        dz = (obj_liq["px"] - idx) / (md["sigma"] * math.sqrt(max(left, 0.25)))
+        sen["obj"] = {"px": obj_liq["px"], "lado": obj_liq["lado"], "dist": round(obj_liq["px"] - idx), "z": round(abs(dz), 1),
+                      "cruza": (obj_liq["px"] - strike) * tdir > 0}
+    ema21 = ema_serie([v[4] for v in LENTO["velas"]], 21)
+    s_ema = [[v[0] + 59, round(e, 2)] for v, e in zip(LENTO["velas"], ema21)][20:]
+    ronda = [v for v in velas if v[0] >= R["open"]]
+    hi_r = max([v[2] for v in ronda] + [idx])
+    lo_r = min([v[3] for v in ronda] + [idx])
     V.clear()
     V.update({
-        "estado": "En vivo", "hora": t.strftime("%H:%M:%S UTC"), "ticker": tk, "cierre": bot.hhmm(t_close),
-        "faltan_s": int((t_close - t).total_seconds()), "objetivo": strike, "btc": idx, "srcs": srcs,
-        "dist": idx - strike, "sigma": md["sigma"], "serie": SERIE["pts"], "velas": LENTO["velas"],
-        "libro": {"ya": ya, "na": na, "yb": yb, "nb": nb, "q_si": round(q_si), "q_no": round(q_no),
-                  "spread": round((ya - yb) * 100, 1) if ya and yb else None},
-        "prob": {"mercado": mid, "modelo": pm, "mezcla": pmix},
-        "ev": {"SI": ev_y, "NO": ev_n}, "lado": lado, "fav": fav, "con": con,
-        "senal": {"estado": estado, "razon": razon, "ventana": [D_MIN_LEFT, D_MAX_LEFT]},
-        "ind": {"rsi1": LENTO["rsi1"], "rsi5": LENTO["rsi5"], "ema": md["ema"], "mom5": mom5, "mom15": md["mom15"],
-                "ch": md["ch"], "buy_pct": md["buy_pct"], "giro": giro},
-        "sens": s_list, "hist": historial(),
+        "sen": sen, "liq": liq, "ema21": s_ema, "hi_r": hi_r, "lo_r": lo_r, "left": left,
+        "entradas": [e for e in R["entradas"]][-20:],
+        "necesita": round(strike - idx), "z_obj": round((idx - strike) / (md["sigma"] * math.sqrt(max(left, 0.25))), 2),
+        "estado": "En vivo", "hora": bot.now_utc().strftime("%H:%M:%S UTC"), "ticker": tk,
+        "open": R["open"], "close": R["close"], "now": now, "strike": strike, "btc": idx, "srcs": srcs,
+        "dir": "SUBE" if p >= 0.5 else "BAJA", "p": p, "p_mkt": mid, "p_mod": pm,
+        "combos": combos, "up_c": up_c, "dn_c": dn_c,
+        "serie_btc": R["btc"], "velas": velas, "velas_1h": LENTO["velas"], "serie_prob": R["prob"],
+        "ballenas": R["ballenas"][-80:], "kalshi_big": R["kalshi_big"][-60:], "fakes": fakes,
+        "ya": ya, "yb": yb, "sigma": md["sigma"],
     })
-
-
-def historial():
-    if not os.path.exists(F_TOMA):
-        return None
-    with open(F_TOMA, encoding="utf-8", newline="") as f:
-        x = [r for r in csv.DictReader(f) if r.get("estrategia") == "D"]
-    if not x:
-        return {"n": 0}
-    pnl = sum(float(r["pnl"]) for r in x)
-    pc = [(1.0 if r["gano"] == "1" else 0.0) - float(r["costo"]) / max(1, int(r["contratos"])) for r in x]
-    m = sum(pc) / len(pc)
-    sd = (sum((v - m) ** 2 for v in pc) / (len(pc) - 1)) ** 0.5 if len(pc) > 1 else 0
-    return {"n": len(x), "gan": sum(r["gano"] == "1" for r in x), "pnl": round(pnl, 2), "pc": round(m * 100, 1),
-            "err": round(1.96 * sd / len(pc) ** 0.5 * 100, 1) if len(pc) > 1 else None,
-            "ult": [{"r": r["ticker"][-12:], "l": r["lado"], "p": r["precio_pagado"], "g": r["gano"], "pnl": r["pnl"]}
-                    for r in x[-8:][::-1]]}
 
 
 def bucle():
@@ -211,127 +436,174 @@ def bucle():
         except Exception as e:
             V["estado"] = f"Error: {str(e)[:120]}"
             print("Error:", e)
-        time.sleep(max(0.5, 2.5 - (time.time() - t0)))
+        time.sleep(max(0.5, 2.0 - (time.time() - t0)))
 
 
 PAGINA = r"""<!doctype html><html lang="es"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Panel Kalshi BTC 15m</title>
 <style>
-:root{--bg:#05070d;--card:#0b1120;--line:#1b2a44;--tx:#d9e6ff;--mut:#7f93b5;--cy:#27e1ff;--gr:#2bff9a;--rd:#ff3d6e;--yl:#ffd23f;--vi:#b07cff}
+:root{--bg:#05070d;--card:#0b1120;--line:#1b2a44;--tx:#d9e6ff;--mut:#7f93b5;--cy:#27e1ff;--gr:#2bff9a;--rd:#ff3d6e;--yl:#ffd23f}
 *{box-sizing:border-box}body{margin:0;background:radial-gradient(1200px 600px at 20% -10%,#0d1f3d 0,var(--bg) 60%);color:var(--tx);
 font:14px/1.4 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-main{max-width:1200px;margin:0 auto;padding:14px}
-.top{display:flex;flex-wrap:wrap;gap:10px;align-items:baseline;justify-content:space-between}
-h1{margin:0;font-size:18px;letter-spacing:.08em;color:var(--cy);text-shadow:0 0 12px #27e1ff88}
-.mut{color:var(--mut)}.gr{color:var(--gr)}.rd{color:var(--rd)}.yl{color:var(--yl)}.cy{color:var(--cy)}
-.grid{display:grid;grid-template-columns:repeat(12,1fr);gap:12px;margin-top:12px}
-.c{background:linear-gradient(180deg,#0d1528,#0a0f1d);border:1px solid var(--line);border-radius:12px;padding:12px;
-box-shadow:inset 0 0 0 1px #ffffff05,0 0 18px #27e1ff10;grid-column:span 12}
-@media(min-width:900px){.s4{grid-column:span 4}.s6{grid-column:span 6}.s8{grid-column:span 8}.s5{grid-column:span 5}.s7{grid-column:span 7}}
-.t{font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--cy);margin-bottom:8px}
-.big{font-size:clamp(20px,5.2vw,30px);font-weight:800;letter-spacing:.02em;overflow-wrap:anywhere}
-.sig{text-align:center;padding:16px 10px;border-radius:12px;border:2px solid var(--line)}
-.sig .big{font-size:clamp(26px,7vw,34px)}
-.ENTRAR{border-color:var(--gr);box-shadow:0 0 28px #2bff9a55;color:var(--gr)}
-.ESPERAR{border-color:var(--yl);box-shadow:0 0 22px #ffd23f33;color:var(--yl)}
-.VENCIDA{border-color:var(--rd);box-shadow:0 0 22px #ff3d6e44;color:var(--rd)}
-.NO{border-color:#5a6785;color:#9aa7c4}
-.row{display:flex;justify-content:space-between;gap:8px;padding:3px 0;border-bottom:1px dashed #1b2a4466}
-.row:last-child{border-bottom:0}
-.bar{height:8px;background:#12203a;border-radius:6px;overflow:hidden;position:relative}
-.bar>i{position:absolute;top:0;bottom:0;border-radius:6px}
-.two{display:grid;grid-template-columns:1fr 1fr;gap:10px}
-.box{border:1px solid var(--line);border-radius:10px;padding:10px;text-align:center}
-.box .big{font-size:24px}
-svg{width:100%;display:block}
-.sens .row{align-items:center}.sens .bar{width:42%}
-.pill{display:inline-block;padding:1px 8px;border-radius:999px;border:1px solid var(--line);font-size:11px}
-.warn{font-size:11.5px;color:var(--mut);margin-top:8px}
-table{width:100%;border-collapse:collapse;font-size:12px}td{padding:4px 6px;border-bottom:1px solid #1b2a4466}
+main{max-width:1200px;margin:0 auto;padding:12px}
+.top{display:flex;flex-wrap:wrap;gap:8px;align-items:baseline;justify-content:space-between}
+h1{margin:0;font-size:17px;letter-spacing:.08em;color:var(--cy);text-shadow:0 0 12px #27e1ff88}
+.mut{color:var(--mut)}.gr{color:var(--gr)}.rd{color:var(--rd)}.yl{color:var(--yl)}
+.c{background:linear-gradient(180deg,#0d1528,#0a0f1d);border:1px solid var(--line);border-radius:12px;padding:12px;margin-top:12px;
+box-shadow:0 0 18px #27e1ff10}
+.t{font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--cy);margin-bottom:8px;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.hero{display:grid;grid-template-columns:1.2fr 1fr;gap:12px;align-items:center}
+@media(max-width:760px){.hero{grid-template-columns:1fr}}
+.dir{border-radius:14px;padding:16px;text-align:center;border:2px solid var(--line)}
+.dir.up{border-color:var(--gr);box-shadow:0 0 30px #2bff9a44}.dir.dn{border-color:var(--rd);box-shadow:0 0 30px #ff3d6e44}
+.dir .w{font-size:clamp(40px,11vw,64px);font-weight:900;letter-spacing:.06em;line-height:1}
+.dir .p{font-size:clamp(22px,6vw,30px);font-weight:800;margin-top:4px}
+.kv{display:flex;justify-content:space-between;gap:8px;padding:4px 0;border-bottom:1px dashed #1b2a4466}
+.kv:last-child{border-bottom:0}.kv b{font-size:18px}
+.combos{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
+@media(max-width:900px){.combos{grid-template-columns:repeat(2,1fr)}}@media(max-width:460px){.combos{grid-template-columns:1fr}}
+.cb{border:1px solid var(--line);border-radius:10px;padding:10px}
+.cb.up{border-color:#2bff9a88;box-shadow:inset 0 0 18px #2bff9a1a}.cb.dn{border-color:#ff3d6e88;box-shadow:inset 0 0 18px #ff3d6e1a}
+.cb h3{margin:0 0 6px;font-size:13px;display:flex;justify-content:space-between}
+.m{display:flex;justify-content:space-between;gap:6px;font-size:12px;padding:2px 0}.m span:last-child{white-space:nowrap}
+.btn{background:#0f1a30;border:1px solid var(--line);color:var(--tx);border-radius:8px;padding:4px 10px;font:inherit;font-size:12px;cursor:pointer}
+.btn.on{border-color:var(--cy);color:var(--cy);box-shadow:0 0 10px #27e1ff55}
+svg{width:100%;display:block;overflow:visible}
+.ley{font-size:11.5px;color:var(--mut);display:flex;flex-wrap:wrap;gap:12px;margin-top:6px}
+.lst{font-size:12px;max-height:180px;overflow:auto}.lst div{padding:3px 0;border-bottom:1px solid #1b2a4455}
+.warn{font-size:11.5px;color:var(--mut);margin-top:10px}
 </style></head><body><main>
-<div class="top"><h1>◢ PANEL KALSHI · BTC 15 MIN</h1><span class="mut" id="hora">conectando…</span></div>
-<div class="grid">
- <div class="c s8"><div class="t">Ronda <span id="tk"></span></div>
-  <div class="two"><div><div class="mut">Objetivo</div><div class="big" id="obj">—</div></div>
-  <div><div class="mut">BTC ahora</div><div class="big" id="btc">—</div><div id="dist"></div></div></div>
-  <svg id="graf" viewBox="0 0 800 230" preserveAspectRatio="none" style="height:230px;margin-top:8px"></svg>
-  <div class="mut" style="font-size:11px">Línea amarilla = objetivo · velas 1 min · línea cian = BTC en esta ronda</div></div>
- <div class="c s4"><div class="t">Señal unificada</div>
-  <div class="sig" id="sigbox"><div class="mut" id="reloj" style="font-size:22px">--:--</div><div class="big" id="sig">—</div><div id="razon" class="mut"></div></div>
-  <div class="row" style="margin-top:10px"><span class="mut">Lado con más ventaja</span><span id="lado">—</span></div>
-  <div class="row"><span class="mut">Ventaja real (con comisión)</span><span id="ev">—</span></div>
-  <div class="row"><span class="mut">Sensores a favor</span><span id="fav">—</span></div>
-  <div class="warn">Reglas de la estrategia D (4–8 min, ventaja ≥ 3¢ sobre el precio REAL). Todavía en prueba: no es ventaja probada.</div></div>
+<div class="top"><h1>◢ BTC 15 MIN · KALSHI</h1><span class="mut" id="hora">conectando…</span></div>
 
- <div class="c s5"><div class="t">Libro de órdenes Kalshi (real)</div>
-  <div class="two"><div class="box"><div class="mut">Comprar SÍ ▲</div><div class="big gr" id="ya">—</div><div class="mut" id="yb"></div></div>
-  <div class="box"><div class="mut">Comprar NO ▼</div><div class="big rd" id="na">—</div><div class="mut" id="nb"></div></div></div>
-  <div style="margin-top:10px" class="row"><span class="mut">Contratos esperando (10 niveles)</span><span id="qq">—</span></div>
-  <div class="bar" style="height:12px"><i id="qbar" style="left:0;background:var(--gr)"></i></div>
-  <div class="row"><span class="mut">Spread</span><span id="spr">—</span></div></div>
+<div class="c"><div class="hero">
+ <div class="dir" id="dirbox"><div class="mut">Lo más probable al cierre</div><div class="w" id="dir">—</div><div class="p" id="prob">—</div>
+  <div class="mut" id="reloj" style="margin-top:6px;font-size:18px">--:--</div></div>
+ <div>
+  <div class="kv"><span class="mut">Objetivo</span><b id="obj">—</b></div>
+  <div class="kv"><span class="mut">BTC ahora</span><b id="btc">—</b></div>
+  <div class="kv"><span class="mut">Distancia</span><b id="dist">—</b></div>
+  <div class="kv"><span class="mut">Mercado Kalshi (libro real)</span><span id="pm">—</span></div>
+  <div class="kv"><span class="mut">Tu modelo</span><span id="pmod">—</span></div>
+  <div class="kv"><span class="mut">Combos</span><span id="cc">—</span></div>
+ </div></div></div>
 
- <div class="c s7"><div class="t">Probabilidad de que cierre ARRIBA del objetivo</div><div id="probs"></div>
-  <div class="warn">Mercado = precio medio del libro real. Modelo = tu modelo A. Mezcla = 50/50 (lo que usa la señal).</div></div>
+<div class="c" id="sencard"><div class="t"><span>Entrada · rebote a favor de la tendencia</span><span class="mut" id="vig"></span></div>
+ <div class="hero"><div><div id="sen_e" style="font-size:clamp(24px,6.5vw,34px);font-weight:900">—</div><div id="sen_d" style="margin-top:4px"></div></div>
+ <div><div class="kv"><span class="mut">Precio del libro</span><b id="sen_ask">—</b></div>
+  <div class="kv"><span class="mut">Precio justo (probabilidad)</span><span id="sen_j">—</span></div>
+  <div class="kv"><span class="mut">Ventaja después de comisión</span><span id="sen_v">—</span></div>
+  <div class="kv"><span class="mut">Imán de liquidaciones</span><span id="sen_o">—</span></div></div></div></div>
 
- <div class="c s6"><div class="t">Indicadores</div><div id="ind"></div></div>
- <div class="c s6 sens"><div class="t">Sensores (5 votan · 4 solo info)</div><div id="sens"></div></div>
- <div class="c s12"><div class="t">Historial estrategia D (del TOMA)</div><div id="hist" class="mut">Corre el TOMA en esta carpeta para ver el historial.</div></div>
-</div></main><script>
+<div class="c"><div class="t"><span>Combos de mediciones</span><span class="mut">cada combo vota si 2 de 3 coinciden</span></div><div class="combos" id="combos"></div></div>
+
+<div class="c"><div class="t"><span>BTC · <span id="vista">ronda completa</span></span>
+ <span><button class="btn on" id="b_r" onclick="setV('r')">Ronda 15 min</button> <button class="btn" id="b_h" onclick="setV('h')">Última hora</button></span></div>
+ <svg id="g1" viewBox="0 0 1000 320" style="height:clamp(260px,46vh,360px)"></svg>
+ <div class="ley"><span><b style="color:#ffd23f">- - -</b> objetivo</span><span><b class="gr">●</b> ballena compra (≥3 BTC)</span><span><b class="rd">●</b> ballena vende</span>
+ <span><b class="rd">▼</b> FAKE DOWN</span><span><b class="gr">▲</b> FAKE UP</span><span><b style="color:#b98cff">····</b> EMA 21 (1 min)</span>
+ <span><b style="color:#ff9f40">━</b> liquidaciones estimadas</span><span><b style="color:#27e1ff">◣◢</b> rango probable al cierre (1σ / 2σ)</span><span><b class="yl">◆</b> aviso de entrada</span></div>
+ <div class="ley" id="info1"></div></div>
+
+<div class="c"><div class="t"><span>Liquidaciones estimadas (imanes)</span><span class="mut">apalancados 25x–100x · últimas 4 h · estimación</span></div><div class="lst" id="liq"></div></div>
+
+<div class="c"><div class="t"><span>Probabilidad de SÍ (sube) en Kalshi</span><span class="mut">● apuestas ≥ $2,000</span></div>
+ <svg id="g2" viewBox="0 0 1000 200" style="height:clamp(150px,26vh,210px)"></svg></div>
+
+<div class="c"><div class="t"><span>Eventos de la ronda</span></div><div class="lst" id="ev"><span class="mut">Sin eventos todavía</span></div>
+ <div class="warn">Solo lectura. Las liquidaciones son estimadas (no son datos reales de futuros) y los umbrales del rebote no están validados. La dirección y los combos no son una ventaja probada: tus pruebas muestran que el mercado ya cobra esta información.</div></div>
+</main><script>
 const $=id=>document.getElementById(id);
 const f=(v,d=2)=>v==null||isNaN(v)?'—':(+v).toFixed(d);
 const usd=v=>v==null?'—':'$'+(+v).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
-let D=null,base=0;
-function reloj(){if(!D)return;const s=Math.max(0,D.faltan_s-Math.round((Date.now()-base)/1000));$('reloj').textContent=String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0')}
-setInterval(reloj,500);
-function bar(p,col){return `<div class="bar"><i style="left:0;width:${Math.max(0,Math.min(100,p*100))}%;background:${col};box-shadow:0 0 10px ${col}"></i></div>`}
-function grafica(d){
- const v=d.velas||[],s=d.serie||[];let ys=[d.objetivo,...s.map(x=>x[1])];v.forEach(x=>ys.push(x[2],x[3]));
- const mx=Math.max(...ys),mn=Math.min(...ys),r=(mx-mn)||1,Y=y=>220-(y-mn)/r*210;
- let o='';const n=v.length||1,w=760/n;
- v.forEach((x,i)=>{const up=x[4]>=x[1],c=up?'#2bff9a':'#ff3d6e',cx=i*w+w/2;   // [t, apertura, máx, mín, cierre]
-  o+=`<line x1="${cx}" x2="${cx}" y1="${Y(x[2])}" y2="${Y(x[3])}" stroke="${c}" stroke-width="1" opacity=".55"/>`+
-  `<rect x="${cx-w*.32}" width="${w*.64}" y="${Y(Math.max(x[1],x[4]))}" height="${Math.max(1,Math.abs(Y(x[1])-Y(x[4])))}" fill="${c}" opacity=".55"/>`});
- o+=`<line x1="0" x2="800" y1="${Y(d.objetivo)}" y2="${Y(d.objetivo)}" stroke="#ffd23f" stroke-dasharray="6 5" stroke-width="1.5"/>`;
- if(s.length>1){const t0=s[0][0],t1=Math.max(s[s.length-1][0],t0+1);
-  o+=`<polyline fill="none" stroke="#27e1ff" stroke-width="2.2" style="filter:drop-shadow(0 0 4px #27e1ff)" points="${s.map(x=>(560+(x[0]-t0)/(t1-t0)*230).toFixed(1)+','+Y(x[1]).toFixed(1)).join(' ')}"/>`}
- $('graf').innerHTML=o}
+const hm=t=>new Date(t*1000).toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
+let D=null,base=0,VISTA='r';
+function setV(v){VISTA=v;$('b_r').className='btn'+(v=='r'?' on':'');$('b_h').className='btn'+(v=='h'?' on':'');$('vista').textContent=v=='r'?'ronda completa':'última hora';if(D)g1(D)}
+window.addEventListener('resize',()=>{if(D){g1(D);g2(D)}});
+setInterval(()=>{if(!D)return;const s=Math.max(0,Math.round(D.close-D.now-(Date.now()-base)/1000));$('reloj').textContent='cierra en '+String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0')},500);
+function interp(s,t){if(!s.length)return null;if(t<=s[0][0])return s[0][1];for(let i=1;i<s.length;i++)if(s[i][0]>=t){const a=s[i-1],b=s[i];return a[1]+(b[1]-a[1])*(t-a[0])/((b[0]-a[0])||1)}return s[s.length-1][1]}
+function g1(d){
+ const sv=$('g1'),W=Math.round(sv.clientWidth)||W,H=Math.round(sv.clientHeight)||320;sv.setAttribute('viewBox',`0 0 ${W} ${H}`);
+ let s,t0,t1;
+ if(VISTA=='r'){t0=d.open;t1=d.close;s=d.velas.filter(v=>v[0]>=t0-60).map(v=>[v[0]+59,v[4]]);
+  if(d.velas.length){const v0=d.velas.find(v=>v[0]>=t0);if(v0)s.unshift([t0,v0[1]])}
+  s=s.filter(x=>x[0]<Math.min(d.now,(d.serie_btc[0]||[d.now])[0]));s=s.concat(d.serie_btc.filter(x=>x[0]>=t0))}
+ else{s=d.velas_1h.map(v=>[v[0]+59,v[4]]).concat(d.serie_btc.slice(-1));t0=s.length?s[0][0]:d.now-3600;t1=d.now+60}
+ s=s.filter(x=>x[0]>=t0).sort((a,b)=>a[0]-b[0]);
+ const ys=s.map(x=>x[1]).concat([d.strike]);(d.fakes||[]).forEach(e=>{if(e.t>=t0)ys.push(e.px)});
+ const sg=d.sigma*Math.sqrt(Math.max(d.left,0)),cone=VISTA=='r'&&d.left>0;if(cone){ys.push(d.btc+sg,d.btc-sg)}
+ let mx=Math.max(...ys),mn=Math.min(...ys);const pad=(mx-mn)*.12||20;mx+=pad;mn-=pad;
+ const X=t=>(t-t0)/(t1-t0)*W,Y=v=>(H-20)-(v-mn)/(mx-mn)*(H-40);
+ let o=`<defs><linearGradient id="ga" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="#27e1ff" stop-opacity=".35"/><stop offset="1" stop-color="#27e1ff" stop-opacity="0"/></linearGradient></defs>`;
+ for(let i=0;i<=4;i++){const v=mn+(mx-mn)*i/4;o+=`<line x1="0" x2="${W}" y1="${Y(v)}" y2="${Y(v)}" stroke="#1b2a44" stroke-width="1"/><text x="${W-4}" y="${Y(v)-3}" fill="#7f93b5" font-size="11" text-anchor="end">${(+v).toFixed(0)}</text>`}
+ const nt=VISTA=='r'?3:6;for(let i=0;i<=nt;i++){const t=t0+(t1-t0)*i/nt;o+=`<text x="${Math.min((W-10),Math.max(10,X(t)))}" y="${H-4}" fill="#7f93b5" font-size="11" text-anchor="middle">${hm(t)}</text>`}
+ if(cone){const x0=X(d.now),x1=X(t1);
+  o+=`<polygon points="${x0},${Y(d.btc)} ${x1},${Y(Math.min(mx,d.btc+2*sg))} ${x1},${Y(Math.max(mn,d.btc-2*sg))}" fill="#27e1ff" fill-opacity=".06"/>`+
+   `<polygon points="${x0},${Y(d.btc)} ${x1},${Y(d.btc+sg)} ${x1},${Y(d.btc-sg)}" fill="#27e1ff" fill-opacity=".12" stroke="#27e1ff" stroke-opacity=".35" stroke-dasharray="3 4"/>`+
+   `<text x="${x1-4}" y="${Y(d.btc+sg)-4}" fill="#7f93b5" font-size="10" text-anchor="end">+1σ ${(d.btc+sg).toFixed(0)}</text><text x="${x1-4}" y="${Y(d.btc-sg)+12}" fill="#7f93b5" font-size="10" text-anchor="end">−1σ ${(d.btc-sg).toFixed(0)}</text>`}
+ (d.liq||[]).forEach(z=>{const c='#ff9f40',lab=(z.lado=='cortos'?'liq. cortos ':'liq. largos ')+z.px.toFixed(0);
+  if(z.px<mx&&z.px>mn)o+=`<line x1="0" x2="${W}" y1="${Y(z.px)}" y2="${Y(z.px)}" stroke="${c}" stroke-opacity="${.25+.6*z.fuerza}" stroke-width="${1+3*z.fuerza}"/><text x="6" y="${Y(z.px)-3}" fill="${c}" font-size="10">${lab}</text>`});
+ const fuera=(d.liq||[]).filter(z=>z.px>=mx||z.px<=mn);const up=fuera.filter(z=>z.px>=mx).sort((a,b)=>a.px-b.px)[0],dn=fuera.filter(z=>z.px<=mn).sort((a,b)=>b.px-a.px)[0];
+ if(up)o+=`<text x="${W/2}" y="12" fill="#ff9f40" font-size="11" text-anchor="middle">↑ liq. cortos ${up.px.toFixed(0)} (+${(up.px-d.btc).toFixed(0)})</text>`;
+ if(dn)o+=`<text x="${W/2}" y="${H-24}" fill="#ff9f40" font-size="11" text-anchor="middle">↓ liq. largos ${dn.px.toFixed(0)} (${(dn.px-d.btc).toFixed(0)})</text>`;
+ const em=(d.ema21||[]).filter(x=>x[0]>=t0&&x[1]<mx&&x[1]>mn);if(em.length>1)o+=`<polyline fill="none" stroke="#b98cff" stroke-width="1.6" stroke-dasharray="2 4" vector-effect="non-scaling-stroke" points="${em.map(x=>X(x[0]).toFixed(1)+','+Y(x[1]).toFixed(1)).join(' ')}"/>`;
+ if(VISTA=='r'&&X(d.now)>160){[['máx',d.hi_r],['mín',d.lo_r]].forEach(([n,v])=>{o+=`<line x1="0" x2="${X(d.now)}" y1="${Y(v)}" y2="${Y(v)}" stroke="#7f93b5" stroke-opacity=".35" stroke-dasharray="1 5"/><text x="${Math.max(30,X(d.now)-4)}" y="${Y(v)+(n=='máx'?-3:11)}" fill="#7f93b5" font-size="10" text-anchor="end">${n} ronda ${v.toFixed(0)}</text>`})}
+ o+=`<line x1="0" x2="${W}" y1="${Y(d.strike)}" y2="${Y(d.strike)}" stroke="#ffd23f" stroke-dasharray="7 6" stroke-width="1.6"/><text x="6" y="${Y(d.strike)-5}" fill="#ffd23f" font-size="12">Objetivo ${(+d.strike).toFixed(2)}</text>`;
+ if(s.length>1){const pts=s.map(x=>X(x[0]).toFixed(1)+','+Y(x[1]).toFixed(1));
+  o+=`<polygon fill="url(#ga)" points="${X(s[0][0])},${H-20} ${pts.join(' ')} ${X(s[s.length-1][0])},${H-20}"/>`+
+  `<polyline fill="none" stroke="#27e1ff" stroke-width="2.4" vector-effect="non-scaling-stroke" style="filter:drop-shadow(0 0 4px #27e1ff)" points="${pts.join(' ')}"/>`;
+  const l=s[s.length-1];o+=`<circle cx="${X(l[0])}" cy="${Y(l[1])}" r="5" fill="#27e1ff"/><text x="${Math.min(X(l[0])+8,(W-70))}" y="${Y(l[1])-8}" fill="#d9e6ff" font-size="12">${(+l[1]).toFixed(0)}</text>`}
+ (d.ballenas||[]).filter(b=>b.t>=t0).forEach(b=>{const y=interp(s,b.t);if(y==null)return;const c=b.lado=='compra'?'#2bff9a':'#ff3d6e';
+  o+=`<circle cx="${X(b.t)}" cy="${Y(y)}" r="${Math.min(14,3+Math.sqrt(b.q)*2)}" fill="${c}" fill-opacity=".35" stroke="${c}" stroke-width="1.5"><title>Ballena ${b.lado} ${b.q} BTC a ${b.px} · ${hm(b.t)}</title></circle>`});
+ (d.fakes||[]).filter(e=>e.t>=t0).forEach(e=>{const dn=e.tipo=='FAKE DOWN',c=dn?'#ff3d6e':'#2bff9a',x=X(e.t),y=Y(e.px)+(dn?12:-12);
+  o+=`<text x="${x}" y="${y}" fill="${c}" font-size="15" text-anchor="middle">${dn?'▼':'▲'}</text><text x="${x}" y="${y+(dn?14:-14)}" fill="${c}" font-size="10" text-anchor="middle">${dn?'FAKE DOWN':'FAKE UP'}<title>${e.d}</title></text>`});
+ (d.entradas||[]).filter(e=>e.t>=t0).forEach(e=>{o+=`<text x="${X(e.t)}" y="${Y(e.px)+5}" fill="#ffd23f" font-size="16" text-anchor="middle">◆</text>`});
+ o+=`<g id="cruz" style="display:none"><line id="cx" y1="0" y2="${H-20}" stroke="#d9e6ff" stroke-opacity=".4"/><rect id="cr" width="150" height="20" rx="4" fill="#0b1120" stroke="#27e1ff"/><text id="ct" fill="#d9e6ff" font-size="12"></text></g>`;
+ sv.innerHTML=o;G1={s,t0,t1,X,Y}}
+let G1=null;
+function cruz(ev){if(!G1||!G1.s.length)return;const g=$('g1'),r=g.getBoundingClientRect(),p=ev.touches?ev.touches[0]:ev,W=r.width,x=(p.clientX-r.left);
+ const t=G1.t0+x/W*(G1.t1-G1.t0);if(t>G1.s[G1.s.length-1][0]+30||t<G1.s[0][0]){$('cruz')&&($('cruz').style.display='none');return}
+ const v=interp(G1.s,t),c=$('cruz');c.style.display='';$('cx').setAttribute('x1',x);$('cx').setAttribute('x2',x);$('cx').setAttribute('y2',r.height-20);
+ const bx=Math.min(W-160,Math.max(0,x-75)),by=Math.max(0,G1.Y(v)-30);$('cr').setAttribute('x',bx);$('cr').setAttribute('y',by);
+ $('ct').setAttribute('x',bx+8);$('ct').setAttribute('y',by+14);$('ct').textContent=hm(t)+'  '+v.toFixed(0)+'  ('+(v-D.strike>=0?'+':'')+(v-D.strike).toFixed(0)+')'}
+['mousemove','touchmove','touchstart'].forEach(e=>document.addEventListener('DOMContentLoaded',()=>{$('g1').addEventListener(e,cruz,{passive:true})}));
+function g2(d){
+ const sv=$('g2'),W=Math.round(sv.clientWidth)||W,H=Math.round(sv.clientHeight)||200;sv.setAttribute('viewBox',`0 0 ${W} ${H}`);
+ const t0=d.open,t1=d.close,s=d.serie_prob.filter(x=>x[0]>=t0).sort((a,b)=>a[0]-b[0]);
+ const X=t=>(t-t0)/(t1-t0)*W,Y=p=>(H-10)-p*(H-20);let o='';
+ [0,.25,.5,.75,1].forEach(p=>{o+=`<line x1="0" x2="${W}" y1="${Y(p)}" y2="${Y(p)}" stroke="${p==.5?'#3a4a6a':'#1b2a44'}" ${p==.5?'stroke-dasharray="6 5"':''}/><text x="${W-4}" y="${Y(p)-3}" fill="#7f93b5" font-size="11" text-anchor="end">${p*100}%</text>`});
+ if(s.length>1){const pts=s.map(x=>X(x[0]).toFixed(1)+','+Y(x[1]).toFixed(1)).join(' '),l=s[s.length-1],c=l[1]>=.5?'#2bff9a':'#ff3d6e';
+  o+=`<polyline fill="none" stroke="${c}" stroke-width="2.4" vector-effect="non-scaling-stroke" points="${pts}"/><circle cx="${X(l[0])}" cy="${Y(l[1])}" r="5" fill="${c}"/><text x="${Math.min(X(l[0])+8,(W-70))}" y="${Y(l[1])-8}" fill="#d9e6ff" font-size="12">${Math.round(l[1]*100)}%</text>`}
+ (d.kalshi_big||[]).forEach(k=>{const y=interp(s,k.t);if(y==null)return;const c=k.lado=='SÍ'?'#2bff9a':'#ff3d6e';
+  o+=`<circle cx="${X(k.t)}" cy="${Y(y)}" r="${Math.min(12,3+Math.sqrt(k.usd/W)*2)}" fill="${c}" fill-opacity=".35" stroke="${c}"><title>Apuesta ${k.lado} $${k.usd} · ${hm(k.t)}</title></circle>`});
+ sv.innerHTML=o}
 async function load(){
  let d;try{d=await (await fetch('/api')).json()}catch(e){$('hora').textContent='sin conexión con el bot';return}
  if(d.estado!=='En vivo'){$('hora').textContent=d.estado;return}
- D=d;base=Date.now();reloj();
- $('hora').textContent='en vivo · '+d.hora+' · cierra '+d.cierre+' (MX)';$('tk').textContent=d.ticker;
- $('obj').textContent=usd(d.objetivo);$('btc').textContent=usd(d.btc);
- const up=d.dist>=0;$('dist').innerHTML=`<span class="${up?'gr':'rd'}">${up?'▲':'▼'} ${usd(Math.abs(d.dist))} ${up?'arriba':'abajo'}</span> <span class="mut">· σ1m ${f(d.sigma,1)}</span>`;
- grafica(d);
- const S=d.senal,cls=S.estado==='ENTRAR'?'ENTRAR':S.estado==='ESPERAR'?'ESPERAR':S.estado==='ENTRADA VENCIDA'?'VENCIDA':'NO';
- $('sigbox').className='sig '+cls;$('sig').textContent=S.estado;$('razon').textContent=S.razon;
- $('lado').innerHTML=d.lado?(d.lado==='SI'?'<span class="gr">SÍ ▲</span>':'<span class="rd">NO ▼</span>'):'—';
- const ev=d.lado?d.ev[d.lado]:null;$('ev').innerHTML=ev==null?'—':`<span class="${ev>=0.03?'gr':ev>0?'yl':'rd'}">${ev>0?'+':''}${f(ev*100,1)}¢</span>`;
- $('fav').textContent=d.lado?`${d.fav}/5 a favor · ${d.con} en contra`:'—';
- const L=d.libro;$('ya').textContent=f(L.ya);$('na').textContent=f(L.na);
- $('yb').textContent='mejor bid SÍ '+f(L.yb);$('nb').textContent='mejor bid NO '+f(L.nb);
- const tq=(L.q_si+L.q_no)||1;$('qq').innerHTML=`<span class="gr">SÍ ${L.q_si.toLocaleString()}</span> · <span class="rd">NO ${L.q_no.toLocaleString()}</span>`;
- $('qbar').style.width=(L.q_si/tq*100)+'%';$('qbar').parentNode.style.background='var(--rd)';
- $('spr').textContent=L.spread==null?'—':L.spread+'¢';
- const P=d.prob;$('probs').innerHTML=[['Mercado',P.mercado,'#27e1ff'],['Tu modelo',P.modelo,'#b07cff'],['Mezcla',P.mezcla,'#2bff9a']].map(([n,v,c])=>
-  `<div class="row"><span>${n}</span><span style="color:${c}">${v==null?'—':f(v*100,1)+'%'}</span></div>${bar(v||0,c)}`).join('');
- const I=d.ind,rc=v=>v==null?'':v>70?'rd':v<30?'gr':'';
- $('ind').innerHTML=`
-  <div class="row"><span class="mut">RSI 1m / 5m</span><span><b class="${rc(I.rsi1)}">${f(I.rsi1,1)}</b> / <b class="${rc(I.rsi5)}">${f(I.rsi5,1)}</b></span></div>
-  <div class="row"><span class="mut">EMA 9 / 21 / 50</span><span>${I.ema.map(x=>f(x,0)).join(' / ')}</span></div>
-  <div class="row"><span class="mut">Alineación EMA</span><span>${I.ema[0]>I.ema[1]&&I.ema[1]>I.ema[2]?'<span class="gr">alcista</span>':I.ema[0]<I.ema[1]&&I.ema[1]<I.ema[2]?'<span class="rd">bajista</span>':'<span class="yl">cruzadas</span>'}</span></div>
-  <div class="row"><span class="mut">Momentum 5m / 15m (σ)</span><span>${f(I.mom5,2)} / ${f(I.mom15,2)}</span></div>
-  <div class="row"><span class="mut">Compras agresivas 5m</span><span>${f(I.buy_pct,0)}%</span></div>
-  <div class="row"><span class="mut">BTC 1h / 4h / 24h</span><span>${['1h','4h','24h'].map(k=>I.ch[k]==null?'—':(I.ch[k]>0?'+':'')+f(I.ch[k],2)+'%').join(' / ')}</span></div>
-  <div class="row"><span class="mut">Giro (sin validar)</span><span class="${I.giro?'yl':'mut'}">${I.giro||'no'}</span></div>
-  <div class="row"><span class="mut">Fuentes BTC</span><span>${Object.entries(d.srcs).map(([k,v])=>k+' '+f(v,0)).join(' · ')}</span></div>`;
- $('sens').innerHTML=d.sens.map(s=>{const c=s.v>0.15?'#2bff9a':s.v<-0.15?'#ff3d6e':'#7f93b5';
-  return `<div class="row"><span title="${s.d}">${s.info?'<span class="mut">':''}${s.n}${s.info?'</span>':''}</span>
-  <div class="bar"><i style="left:${s.v>=0?50:50+s.v*50}%;width:${Math.abs(s.v)*50}%;background:${c};box-shadow:0 0 8px ${c}"></i><i style="left:50%;width:1px;background:#3a4a6a"></i></div></div>`}).join('');
- const H=d.hist;if(H&&H.n){$('hist').innerHTML=`<div class="row"><span>${H.n} operaciones · ${Math.round(H.gan/H.n*100)}% ganadas</span>
-  <span class="${H.pnl>=0?'gr':'rd'}">${H.pnl>0?'+':''}${f(H.pnl)} USD · ${H.pc>0?'+':''}${f(H.pc,1)}¢/contrato ${H.err!=null?'±'+f(H.err,0)+'¢':''}</span></div>
-  <table>${H.ult.map(o=>`<tr><td>${o.r}</td><td>${o.l}</td><td>${f(o.p,2)}</td><td>${o.g=='1'?'✅':'❌'}</td><td class="${+o.pnl>=0?'gr':'rd'}">${f(o.pnl)}</td></tr>`).join('')}</table>`}
- else if(H){$('hist').textContent='La D del TOMA todavía no tiene operaciones cerradas.'}
+ D=d;base=Date.now();$('hora').textContent='en vivo · '+d.hora+' · '+d.ticker;
+ const up=d.dir=='SUBE';$('dirbox').className='dir '+(up?'up':'dn');
+ $('dir').innerHTML=`<span class="${up?'gr':'rd'}">${up?'▲ SUBE':'▼ BAJA'}</span>`;
+ $('prob').innerHTML=`<span class="${up?'gr':'rd'}">${Math.round((up?d.p:1-d.p)*100)}% probable</span>`;
+ $('obj').textContent=usd(d.strike);$('btc').textContent=usd(d.btc);
+ const di=d.btc-d.strike;$('dist').innerHTML=`<span class="${di>=0?'gr':'rd'}">${di>=0?'▲ +':'▼ '}${usd(di).replace('$-','-$')}</span>`;
+ $('pm').innerHTML=d.p_mkt==null?'—':`sube ${Math.round(d.p_mkt*100)}% · baja ${Math.round((1-d.p_mkt)*100)}%`;
+ $('pmod').innerHTML=`sube ${Math.round(d.p_mod*100)}% · baja ${Math.round((1-d.p_mod)*100)}%`;
+ $('cc').innerHTML=`<span class="gr">${d.up_c}▲</span> · <span class="rd">${d.dn_c}▼</span> de 4`;
+ $('combos').innerHTML=d.combos.map(c=>`<div class="cb ${c.v>0?'up':c.v<0?'dn':''}"><h3><span>${c.n}</span><span class="${c.v>0?'gr':c.v<0?'rd':'mut'}">${c.v>0?'▲ SUBE':c.v<0?'▼ BAJA':'· mixto'}</span></h3>`+
+  c.m.map(m=>`<div class="m"><span class="mut">${m.v>0?'<b class=gr>▲</b>':m.v<0?'<b class=rd>▼</b>':'<b>·</b>'} ${m.n}</span><span>${m.d}</span></div>`).join('')+`</div>`).join('');
+ const sn=d.sen||{};$('sen_e').innerHTML=`<span class="${sn.c||'mut'}">${sn.e||'—'}</span>`;$('sen_d').textContent=sn.d||'';
+ $('sencard').style.boxShadow=sn.e&&sn.e.startsWith('ENTRAR')?'0 0 30px '+(sn.c=='gr'?'#2bff9a55':'#ff3d6e55'):'';
+ $('vig').textContent=sn.vig?('vigente '+Math.round(sn.vig)+' s'):'';
+ $('sen_ask').textContent=sn.ask!=null?(sn.lado||(d.dir=='SUBE'?'SÍ':'NO'))+' a '+f(sn.ask,2):'—';
+ $('sen_j').textContent=sn.justo!=null?f(sn.justo,2):'—';
+ $('sen_v').innerHTML=sn.ventaja!=null?`<b class="${sn.ventaja>=0.03?'gr':sn.ventaja>=0?'yl':'rd'}">${sn.ventaja>=0?'+':''}${Math.round(sn.ventaja*100)}¢ ${sn.ventaja>=0.03?'(buena)':sn.ventaja>=0?'(poca)':'(caro: no)'}</b>`:'—';
+ $('sen_o').innerHTML=sn.obj?`${f(sn.obj.px,0)} (${sn.obj.dist>0?'+':''}${sn.obj.dist} USD, ${sn.obj.z}σ) ${sn.obj.cruza?'<span class=gr>cruza el objetivo</span>':'<span class=mut>no cruza el objetivo</span>'}`:'—';
+ $('info1').innerHTML=`<span>Necesita moverse <b>${d.necesita>=0?'+':''}${d.necesita} USD</b> para cambiar de lado</span><span>Distancia al objetivo: <b>${d.z_obj>=0?'+':''}${d.z_obj}σ</b> ${Math.abs(d.z_obj)<0.5?'(moneda al aire)':Math.abs(d.z_obj)<1.5?'(ventaja moderada)':'(casi decidido)'}</span><span>σ 1 min: ${f(d.sigma,0)} USD</span>`;
+ $('liq').innerHTML=(d.liq||[]).map(z=>`<div><b style="color:#ff9f40">${z.lado=='cortos'?'↑ cortos':'↓ largos'}</b> ${f(z.px,0)} <span class="mut">(${z.px-d.btc>=0?'+':''}${(z.px-d.btc).toFixed(0)} USD · ${(Math.abs(z.px-d.btc)/(d.sigma*Math.sqrt(Math.max(d.left,.25)))).toFixed(1)}σ de la ronda)</span> ${'▮'.repeat(Math.max(1,Math.round(z.fuerza*8)))}</div>`).join('')||'<span class="mut">—</span>';
+ g1(d);g2(d);
+ const ev=[...d.fakes.map(e=>({t:e.t,h:`<b class="${e.tipo=='FAKE DOWN'?'rd':'gr'}">${e.tipo}</b> · ${e.d}`})),
+  ...d.ballenas.map(b=>({t:b.t,h:`<b class="${b.lado=='compra'?'gr':'rd'}">🐋 ballena ${b.lado}</b> ${b.q} BTC a ${f(b.px,0)}`})),
+  ...d.kalshi_big.map(k=>({t:k.t,h:`<b class="${k.lado=='SÍ'?'gr':'rd'}">💰 apuesta ${k.lado}</b> $${k.usd.toLocaleString()} en Kalshi`}))].sort((a,b)=>b.t-a.t).slice(0,40);
+ $('ev').innerHTML=ev.length?ev.map(e=>`<div><span class="mut">${hm(e.t)}</span> ${e.h}</div>`).join(''):'<span class="mut">Sin eventos todavía</span>';
 }
 load();setInterval(load,2000);
 </script></body></html>"""

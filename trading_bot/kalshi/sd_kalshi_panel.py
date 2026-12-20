@@ -21,12 +21,14 @@ Se abre solo en http://localhost:8093 y se actualiza cada 2 s. Muestra:
   · Zonas de LIQUIDACIÓN ESTIMADAS (imanes): donde quedarían los stops forzados de apalancados a 25x/50x/100x
     según el volumen de las últimas 4 horas. Es una estimación: los datos reales de futuros de Binance
     están bloqueados desde los servidores de EE. UU.
-  · LIQUIDACIONES REALES de BTC perpetuo (Deribit; OKX si tu red lo permite) marcadas en la gráfica,
+  · LIQUIDACIONES REALES de BTC perpetuo (Binance en vivo y OKX si tu red lo permite; Deribit siempre) marcadas en la gráfica,
     BARRIDAS (⚡ cuando el precio cruza una zona estimada) y aviso cuando el precio está CERCA de una zona.
   · Cono de rango probable al cierre (1σ y 2σ), EMA 21 de 1 min, máximo y mínimo de la ronda, cruz al pasar el dedo.
 
 Nada de esto es una ventaja probada: es para VER el mercado. Los umbrales del rebote no están validados.
 Necesita sd_kalshi_btc15m_real.py en la misma carpeta.
+
+Para las liquidaciones de Binance:  pip install websocket-client   (una sola vez)
 
 Uso:  python sd_kalshi_panel.py            (solo en esta compu)
       python sd_kalshi_panel.py --red      (también desde tu celular en la misma red wifi: http://IP-DE-TU-PC:8093)
@@ -70,7 +72,53 @@ REB_GIRO = 0.4     # cuánto debe retomar la tendencia desde el extremo del rebo
 ENT_VIGENCIA = 90  # segundos que dura vigente un aviso de entrada
 LIQ_REAL_MIN = 50_000   # liquidación real que se lista como evento (USD)
 # liquidaciones REALES (no estimadas), de toda la última hora
-LIQ = {"real": [], "der_ts": 0, "okx_ts": 0, "okx_fallas": 0, "barridas": [], "zonas_prev": [], "t_prev": 0.0}
+LIQ = {"real": [], "der_ts": 0, "okx_ts": 0, "okx_fallas": 0, "barridas": [], "zonas_prev": [], "t_prev": 0.0,
+       "bin_nuevos": [], "bin_estado": "apagado"}
+BIN_LOCK = threading.Lock()
+
+
+def binance_liquidaciones():
+    """Liquidaciones reales de Binance Futuros en vivo (WebSocket btcusdt@forceOrder).
+    Necesita: pip install websocket-client. Binance manda como máximo 1 liquidación por segundo (la última).
+    Desde servidores de EE. UU. está bloqueado; desde México debería funcionar."""
+    try:
+        import websocket  # paquete websocket-client
+    except ImportError:
+        LIQ["bin_estado"] = "falta instalar: pip install websocket-client"
+        print("Liquidaciones de Binance apagadas: falta instalar websocket-client (pip install websocket-client)")
+        return
+
+    def al_mensaje(ws, msg):
+        try:
+            o = json.loads(msg)["o"]
+            q = float(o.get("z") or o.get("q") or 0)
+            px = float(o.get("ap") or o.get("p") or 0)
+            ev = {"t": int(o["T"]) / 1000, "px": px, "usd": round(q * px),
+                  "lado": "largos" if o["S"] == "SELL" else "cortos", "fuente": "Binance"}
+            with BIN_LOCK:
+                LIQ["bin_nuevos"].append(ev)
+            LIQ["bin_estado"] = "conectado"
+        except Exception:
+            pass
+
+    def al_abrir(ws):
+        LIQ["bin_estado"] = "conectado"
+        print("Liquidaciones de Binance: conectado")
+
+    fallas = 0
+    while fallas < 5:
+        t0 = time.time()
+        try:
+            ws = websocket.WebSocketApp("wss://fstream.binance.com/ws/btcusdt@forceOrder",
+                                        on_message=al_mensaje, on_open=al_abrir)
+            ws.run_forever(ping_interval=60, ping_timeout=20)
+        except Exception as e:
+            print("Binance liquidaciones:", str(e)[:80])
+        LIQ["bin_estado"] = "reconectando"
+        fallas = 0 if time.time() - t0 > 300 else fallas + 1
+        time.sleep(5 * (fallas + 1))
+    LIQ["bin_estado"] = "no disponible desde esta red"
+    print("Liquidaciones de Binance no disponibles desde esta red; se usan Deribit y OKX.")
 
 
 def rsi(c, n=14):
@@ -279,6 +327,9 @@ def liquidaciones_reales():
             LIQ["okx_fallas"] += 1
             if LIQ["okx_fallas"] == 3:
                 print("OKX no disponible desde esta red; se usan solo las liquidaciones de Deribit.", str(e)[:60])
+    with BIN_LOCK:
+        nuevos += LIQ["bin_nuevos"]
+        LIQ["bin_nuevos"] = []
     LIQ["real"] = [x for x in LIQ["real"] + nuevos if x["t"] >= time.time() - 3600]
 
 
@@ -520,7 +571,7 @@ def ciclo():
     V.clear()
     V.update({
         "cerca": cerca, "avisos": avisos, "liq_real": LIQ["real"][-200:], "barridas": LIQ["barridas"][-30:],
-        "liq_ronda": {"largos": rl, "cortos": rc}, "okx": LIQ["okx_fallas"] < 3,
+        "liq_ronda": {"largos": rl, "cortos": rc}, "okx": LIQ["okx_fallas"] < 3, "bin": LIQ["bin_estado"],
         "sen": sen, "liq": liq, "ema21": s_ema, "hi_r": hi_r, "lo_r": lo_r, "left": left,
         "entradas": [e for e in R["entradas"]][-20:],
         "necesita": round(strike - idx), "z_obj": round((idx - strike) / (md["sigma"] * math.sqrt(max(left, 0.25))), 2),
@@ -536,6 +587,7 @@ def ciclo():
 
 def bucle():
     threading.Thread(target=bot.price_loop, daemon=True).start()
+    threading.Thread(target=binance_liquidaciones, daemon=True).start()
     while True:
         t0 = time.time()
         try:
@@ -720,7 +772,7 @@ async function load(){
  $('sen_o').innerHTML=sn.obj?`${f(sn.obj.px,0)} (${sn.obj.dist>0?'+':''}${sn.obj.dist} USD, ${sn.obj.z}σ) ${sn.obj.cruza?'<span class=gr>cruza el objetivo</span>':'<span class=mut>no cruza el objetivo</span>'}`:'—';
  $('info1').innerHTML=`<span>Necesita moverse <b>${d.necesita>=0?'+':''}${d.necesita} USD</b> para cambiar de lado</span><span>Distancia al objetivo: <b>${d.z_obj>=0?'+':''}${d.z_obj}σ</b> ${Math.abs(d.z_obj)<0.5?'(moneda al aire)':Math.abs(d.z_obj)<1.5?'(ventaja moderada)':'(casi decidido)'}</span><span>σ 1 min: ${f(d.sigma,0)} USD</span>`;
  const k$=v=>v>=1e6?'$'+(v/1e6).toFixed(1)+'M':'$'+Math.round(v/1e3)+'k';
- $('liqfuente').textContent='reales: Deribit'+(d.okx?' + OKX':'')+' · zonas: estimadas';
+ $('liqfuente').textContent='reales: '+(d.bin=='conectado'?'Binance + ':'')+'Deribit'+(d.okx?' + OKX':'')+' · zonas: estimadas'+(d.bin!='conectado'?' · Binance: '+d.bin:'');
  $('avisos').innerHTML=(d.avisos||[]).map(a=>`<div class="av">${a}</div>`).join('');
  const cz=z=>z?`${f(z.px,0)} <span class="${z.cerca?'yl':'mut'}">(${z.dist>0?'+':''}${z.dist} USD · ${z.s5}σ 5m)${z.cerca?' CERCA':''}</span>`:'—';
  $('cz_c').innerHTML=cz(d.cerca.cortos);$('cz_l').innerHTML=cz(d.cerca.largos);

@@ -21,6 +21,8 @@ Se abre solo en http://localhost:8093 y se actualiza cada 2 s. Muestra:
   · Zonas de LIQUIDACIÓN ESTIMADAS (imanes): donde quedarían los stops forzados de apalancados a 25x/50x/100x
     según el volumen de las últimas 4 horas. Es una estimación: los datos reales de futuros de Binance
     están bloqueados desde los servidores de EE. UU.
+  · LIQUIDACIONES REALES de BTC perpetuo (Deribit; OKX si tu red lo permite) marcadas en la gráfica,
+    BARRIDAS (⚡ cuando el precio cruza una zona estimada) y aviso cuando el precio está CERCA de una zona.
   · Cono de rango probable al cierre (1σ y 2σ), EMA 21 de 1 min, máximo y mínimo de la ronda, cruz al pasar el dedo.
 
 Nada de esto es una ventaja probada: es para VER el mercado. Los umbrales del rebote no están validados.
@@ -66,6 +68,9 @@ LENTO = {"t": 0.0, "tk_t": 0.0}
 REB_MIN = 0.8      # rebote mínimo en contra de la tendencia, en σ de 1 min
 REB_GIRO = 0.4     # cuánto debe retomar la tendencia desde el extremo del rebote, en σ
 ENT_VIGENCIA = 90  # segundos que dura vigente un aviso de entrada
+LIQ_REAL_MIN = 50_000   # liquidación real que se lista como evento (USD)
+# liquidaciones REALES (no estimadas), de toda la última hora
+LIQ = {"real": [], "der_ts": 0, "okx_ts": 0, "okx_fallas": 0, "barridas": [], "zonas_prev": [], "t_prev": 0.0}
 
 
 def rsi(c, n=14):
@@ -231,6 +236,85 @@ def mapa_liquidaciones(k, precio, paso=25.0):
     return sorted(out, key=lambda z: abs(z["px"] - precio))
 
 
+def liquidaciones_reales():
+    """Liquidaciones reales de BTC perpetuo: Deribit (siempre) y OKX (si tu red lo permite; si falla 3 veces
+    se apaga). Cada evento: hora, precio, USD y qué lado fue liquidado (largos = forzados a vender)."""
+    nuevos = []
+    try:
+        js = bot.get("https://www.deribit.com/api/v2/public/get_last_trades_by_instrument",
+                     {"instrument_name": "BTC-PERPETUAL", "count": 1000, "include_old": "true"}, tries=1)
+        for t in js["result"]["trades"]:
+            if t["timestamp"] <= LIQ["der_ts"] or not t.get("liquidation"):
+                continue
+            liq = t["liquidation"]          # quién fue liquidado: T = el que tomó, M = el que estaba en el libro
+            vende = t["direction"] == "sell"
+            lados = []
+            if "T" in liq:
+                lados.append("largos" if vende else "cortos")
+            if "M" in liq:
+                lados.append("cortos" if vende else "largos")
+            for lado in lados:
+                nuevos.append({"t": t["timestamp"] / 1000, "px": t["price"], "usd": round(t["amount"]),
+                               "lado": lado, "fuente": "Deribit"})
+        if js["result"]["trades"]:
+            LIQ["der_ts"] = max(LIQ["der_ts"], max(t["timestamp"] for t in js["result"]["trades"]))
+    except Exception as e:
+        print("Liquidaciones Deribit no disponibles:", str(e)[:80])
+    if LIQ["okx_fallas"] < 3:
+        try:
+            js = bot.get("https://www.okx.com/api/v5/public/liquidation-orders",
+                         {"instType": "SWAP", "instFamily": "BTC-USDT", "state": "filled", "limit": 100}, tries=1)
+            for blk in js.get("data", []):
+                for d in blk.get("details", []):
+                    ts = int(d["ts"])
+                    if ts <= LIQ["okx_ts"]:
+                        continue
+                    px = float(d["bkPx"])
+                    lado = "largos" if d.get("posSide") == "long" or (d.get("posSide") in ("", "net", None) and d.get("side") == "sell") else "cortos"
+                    nuevos.append({"t": ts / 1000, "px": px, "usd": round(float(d["sz"]) * 0.01 * px),
+                                   "lado": lado, "fuente": "OKX"})
+                    LIQ["okx_ts"] = max(LIQ["okx_ts"], ts)
+            LIQ["okx_fallas"] = 0
+        except Exception as e:
+            LIQ["okx_fallas"] += 1
+            if LIQ["okx_fallas"] == 3:
+                print("OKX no disponible desde esta red; se usan solo las liquidaciones de Deribit.", str(e)[:60])
+    LIQ["real"] = [x for x in LIQ["real"] + nuevos if x["t"] >= time.time() - 3600]
+
+
+def detectar_barridas(zonas_nuevas, velas, idx):
+    """Una zona estimada de liquidación se 'barre' cuando el precio la cruza. Compara las zonas del ciclo
+    anterior con el rango de precios desde entonces."""
+    now = time.time()
+    t_prev = LIQ["t_prev"] or now
+    pxs = [p for t, p in R.get("btc", []) if t >= t_prev - 5] + [idx]
+    pxs += [v[3] for v in velas if v[0] + 60 >= t_prev] + [v[2] for v in velas if v[0] + 60 >= t_prev]
+    lo, hi = min(pxs), max(pxs)
+    for z in LIQ["zonas_prev"]:
+        barrida = (z["lado"] == "largos" and lo <= z["px"]) or (z["lado"] == "cortos" and hi >= z["px"])
+        if barrida and z["fuerza"] >= 0.25:
+            reales = sum(x["usd"] for x in LIQ["real"] if x["lado"] == z["lado"] and x["t"] >= now - 120)
+            LIQ["barridas"].append({"t": now, "px": z["px"], "lado": z["lado"], "fuerza": z["fuerza"],
+                                    "reales": reales})
+    LIQ["barridas"] = [b for b in LIQ["barridas"] if b["t"] >= now - 3600]
+    LIQ["zonas_prev"] = zonas_nuevas
+    LIQ["t_prev"] = now
+
+
+def cercania(liq, idx, sigma):
+    """Zona más cercana arriba y abajo y si está 'cerca' (a menos de 1σ de 5 minutos)."""
+    s5 = sigma * math.sqrt(5)
+    out = {}
+    for lado, sg in (("cortos", 1), ("largos", -1)):
+        zs = [z for z in liq if z["lado"] == lado and (z["px"] - idx) * sg > 0]
+        if zs:
+            z = min(zs, key=lambda z: abs(z["px"] - idx))
+            d = z["px"] - idx
+            out[lado] = {"px": z["px"], "dist": round(d), "s5": round(abs(d) / s5, 2), "fuerza": z["fuerza"],
+                         "cerca": abs(d) <= s5}
+    return out
+
+
 def ema_serie(c, n):
     out, e, a = [], None, 2 / (n + 1)
     for v in c:
@@ -302,6 +386,8 @@ def datos_lentos(tk, idx, strike, price):
         velas = bot.chart_candles()             # Coinbase 1 min, USD: [t, apertura, máx, mín, cierre]
     except Exception:
         velas = []
+    liquidaciones_reales()
+    detectar_barridas(liq, velas, idx)
     try:
         ballenas_binance()
     except Exception as e:
@@ -412,8 +498,29 @@ def ciclo():
     ronda = [v for v in velas if v[0] >= R["open"]]
     hi_r = max([v[2] for v in ronda] + [idx])
     lo_r = min([v[3] for v in ronda] + [idx])
+    cerca = cercania(liq, idx, md["sigma"])
+    reales_r = [x for x in LIQ["real"] if x["t"] >= R["open"]]
+    rl = sum(x["usd"] for x in reales_r if x["lado"] == "largos")
+    rc = sum(x["usd"] for x in reales_r if x["lado"] == "cortos")
+    avisos = []
+    for lado, z in cerca.items():
+        if z["cerca"]:
+            avisos.append(f"⚠️ CERCA de liquidaciones de {lado} en {z['px']:,.0f} ({z['dist']:+,} USD). "
+                          f"Si la rompe puede {'acelerar la caída' if lado == 'largos' else 'acelerar la subida'} "
+                          f"(barrida) y luego rebotar.")
+    ult_b = LIQ["barridas"][-1] if LIQ["barridas"] else None
+    if ult_b and now - ult_b["t"] < 300:
+        avisos.append(f"⚡ BARRIDA de {ult_b['lado']} en {ult_b['px']:,.0f} hace {int((now - ult_b['t']) / 60)} min"
+                      + (f" (reales: ${ult_b['reales']:,.0f})" if ult_b["reales"] else "")
+                      + ". Después de una barrida suele haber rebote o aceleración: no persigas.")
+    if tdir and sen.get("e", "").startswith("ENTRAR"):
+        z = cerca.get("largos" if tdir < 0 else "cortos")
+        if z and z["s5"] < 0.5:
+            sen["d"] += f" Ojo: zona de liquidaciones a {z['dist']:+,} USD; puede barrer y regresar."
     V.clear()
     V.update({
+        "cerca": cerca, "avisos": avisos, "liq_real": LIQ["real"][-200:], "barridas": LIQ["barridas"][-30:],
+        "liq_ronda": {"largos": rl, "cortos": rc}, "okx": LIQ["okx_fallas"] < 3,
         "sen": sen, "liq": liq, "ema21": s_ema, "hi_r": hi_r, "lo_r": lo_r, "left": left,
         "entradas": [e for e in R["entradas"]][-20:],
         "necesita": round(strike - idx), "z_obj": round((idx - strike) / (md["sigma"] * math.sqrt(max(left, 0.25))), 2),
@@ -471,6 +578,7 @@ box-shadow:0 0 18px #27e1ff10}
 svg{width:100%;display:block;overflow:visible}
 .ley{font-size:11.5px;color:var(--mut);display:flex;flex-wrap:wrap;gap:12px;margin-top:6px}
 .lst{font-size:12px;max-height:180px;overflow:auto}.lst div{padding:3px 0;border-bottom:1px solid #1b2a4455}
+.av{border:1px solid #ff9f40;border-radius:8px;padding:8px 10px;margin-bottom:8px;color:#ffd9b0;box-shadow:0 0 14px #ff9f4033}
 .warn{font-size:11.5px;color:var(--mut);margin-top:10px}
 </style></head><body><main>
 <div class="top"><h1>◢ BTC 15 MIN · KALSHI</h1><span class="mut" id="hora">conectando…</span></div>
@@ -501,10 +609,19 @@ svg{width:100%;display:block;overflow:visible}
  <svg id="g1" viewBox="0 0 1000 320" style="height:clamp(260px,46vh,360px)"></svg>
  <div class="ley"><span><b style="color:#ffd23f">- - -</b> objetivo</span><span><b class="gr">●</b> ballena compra (≥3 BTC)</span><span><b class="rd">●</b> ballena vende</span>
  <span><b class="rd">▼</b> FAKE DOWN</span><span><b class="gr">▲</b> FAKE UP</span><span><b style="color:#b98cff">····</b> EMA 21 (1 min)</span>
- <span><b style="color:#ff9f40">━</b> liquidaciones estimadas</span><span><b style="color:#27e1ff">◣◢</b> rango probable al cierre (1σ / 2σ)</span><span><b class="yl">◆</b> aviso de entrada</span></div>
+ <span><b style="color:#ff9f40">━</b> liquidaciones estimadas</span><span><b style="color:#27e1ff">◣◢</b> rango probable al cierre (1σ / 2σ)</span><span><b class="yl">◆</b> aviso de entrada</span><span><b style="color:#ff9f40">⚡</b> barrida de liquidaciones</span><span><b style="color:#ff9f40">■</b> liquidación real</span></div>
  <div class="ley" id="info1"></div></div>
 
-<div class="c"><div class="t"><span>Liquidaciones estimadas (imanes)</span><span class="mut">apalancados 25x–100x · últimas 4 h · estimación</span></div><div class="lst" id="liq"></div></div>
+<div class="c"><div class="t"><span>Liquidaciones</span><span class="mut" id="liqfuente"></span></div>
+ <div id="avisos"></div>
+ <div class="hero" style="gap:10px">
+  <div><div class="kv"><span class="mut">↑ Cortos más cerca</span><span id="cz_c">—</span></div>
+   <div class="kv"><span class="mut">↓ Largos más cerca</span><span id="cz_l">—</span></div>
+   <div class="kv"><span class="mut">Reales en la ronda</span><span id="lq_r">—</span></div>
+   <div class="kv"><span class="mut">Reales última hora</span><span id="lq_h">—</span></div></div>
+  <div><div class="mut" style="font-size:11px;margin-bottom:4px">ZONAS ESTIMADAS (25x–100x, últimas 4 h)</div><div class="lst" id="liq" style="max-height:150px"></div></div>
+ </div>
+ <div class="mut" style="font-size:11px;margin:8px 0 4px">BARRIDAS Y LIQUIDACIONES REALES GRANDES</div><div class="lst" id="barr"></div></div>
 
 <div class="c"><div class="t"><span>Probabilidad de SÍ (sube) en Kalshi</span><span class="mut">● apuestas ≥ $2,000</span></div>
  <svg id="g2" viewBox="0 0 1000 200" style="height:clamp(150px,26vh,210px)"></svg></div>
@@ -556,6 +673,10 @@ function g1(d){
   o+=`<circle cx="${X(b.t)}" cy="${Y(y)}" r="${Math.min(14,3+Math.sqrt(b.q)*2)}" fill="${c}" fill-opacity=".35" stroke="${c}" stroke-width="1.5"><title>Ballena ${b.lado} ${b.q} BTC a ${b.px} · ${hm(b.t)}</title></circle>`});
  (d.fakes||[]).filter(e=>e.t>=t0).forEach(e=>{const dn=e.tipo=='FAKE DOWN',c=dn?'#ff3d6e':'#2bff9a',x=X(e.t),y=Y(e.px)+(dn?12:-12);
   o+=`<text x="${x}" y="${y}" fill="${c}" font-size="15" text-anchor="middle">${dn?'▼':'▲'}</text><text x="${x}" y="${y+(dn?14:-14)}" fill="${c}" font-size="10" text-anchor="middle">${dn?'FAKE DOWN':'FAKE UP'}<title>${e.d}</title></text>`});
+ (d.barridas||[]).filter(b=>b.t>=t0).forEach(b=>{if(b.px>mx||b.px<mn)return;const x=X(b.t);
+  o+=`<text x="${x}" y="${Y(b.px)+6}" fill="#ff9f40" font-size="18" text-anchor="middle" style="filter:drop-shadow(0 0 4px #ff9f40)">⚡<title>Barrida de ${b.lado} en ${b.px.toFixed(0)}</title></text><text x="${x}" y="${Y(b.px)+(b.lado=='largos'?20:-10)}" fill="#ff9f40" font-size="9" text-anchor="middle">barrida ${b.lado}</text>`});
+ (d.liq_real||[]).filter(q=>q.t>=t0&&q.px<mx&&q.px>mn).forEach(q=>{const r=Math.min(9,2+Math.sqrt(q.usd/20000));
+  o+=`<rect x="${X(q.t)-r}" y="${Y(q.px)-r}" width="${2*r}" height="${2*r}" fill="${q.lado=='largos'?'#ff3d6e':'#2bff9a'}" fill-opacity=".5" stroke="#ff9f40"><title>Liquidación real de ${q.lado} $${q.usd.toLocaleString()} (${q.fuente})</title></rect>`});
  (d.entradas||[]).filter(e=>e.t>=t0).forEach(e=>{o+=`<text x="${X(e.t)}" y="${Y(e.px)+5}" fill="#ffd23f" font-size="16" text-anchor="middle">◆</text>`});
  o+=`<g id="cruz" style="display:none"><line id="cx" y1="0" y2="${H-20}" stroke="#d9e6ff" stroke-opacity=".4"/><rect id="cr" width="150" height="20" rx="4" fill="#0b1120" stroke="#27e1ff"/><text id="ct" fill="#d9e6ff" font-size="12"></text></g>`;
  sv.innerHTML=o;G1={s,t0,t1,X,Y}}
@@ -598,10 +719,22 @@ async function load(){
  $('sen_v').innerHTML=sn.ventaja!=null?`<b class="${sn.ventaja>=0.03?'gr':sn.ventaja>=0?'yl':'rd'}">${sn.ventaja>=0?'+':''}${Math.round(sn.ventaja*100)}¢ ${sn.ventaja>=0.03?'(buena)':sn.ventaja>=0?'(poca)':'(caro: no)'}</b>`:'—';
  $('sen_o').innerHTML=sn.obj?`${f(sn.obj.px,0)} (${sn.obj.dist>0?'+':''}${sn.obj.dist} USD, ${sn.obj.z}σ) ${sn.obj.cruza?'<span class=gr>cruza el objetivo</span>':'<span class=mut>no cruza el objetivo</span>'}`:'—';
  $('info1').innerHTML=`<span>Necesita moverse <b>${d.necesita>=0?'+':''}${d.necesita} USD</b> para cambiar de lado</span><span>Distancia al objetivo: <b>${d.z_obj>=0?'+':''}${d.z_obj}σ</b> ${Math.abs(d.z_obj)<0.5?'(moneda al aire)':Math.abs(d.z_obj)<1.5?'(ventaja moderada)':'(casi decidido)'}</span><span>σ 1 min: ${f(d.sigma,0)} USD</span>`;
+ const k$=v=>v>=1e6?'$'+(v/1e6).toFixed(1)+'M':'$'+Math.round(v/1e3)+'k';
+ $('liqfuente').textContent='reales: Deribit'+(d.okx?' + OKX':'')+' · zonas: estimadas';
+ $('avisos').innerHTML=(d.avisos||[]).map(a=>`<div class="av">${a}</div>`).join('');
+ const cz=z=>z?`${f(z.px,0)} <span class="${z.cerca?'yl':'mut'}">(${z.dist>0?'+':''}${z.dist} USD · ${z.s5}σ 5m)${z.cerca?' CERCA':''}</span>`:'—';
+ $('cz_c').innerHTML=cz(d.cerca.cortos);$('cz_l').innerHTML=cz(d.cerca.largos);
+ $('lq_r').innerHTML=`<span class="rd">largos ${k$(d.liq_ronda.largos)}</span> · <span class="gr">cortos ${k$(d.liq_ronda.cortos)}</span>`;
+ const hl=(d.liq_real||[]).reduce((a,q)=>(a[q.lado]+=q.usd,a),{largos:0,cortos:0});
+ $('lq_h').innerHTML=`<span class="rd">largos ${k$(hl.largos)}</span> · <span class="gr">cortos ${k$(hl.cortos)}</span>`;
+ const bev=[...(d.barridas||[]).map(b=>({t:b.t,h:`<b style="color:#ff9f40">⚡ BARRIDA de ${b.lado}</b> zona ${f(b.px,0)}${b.reales?' · reales '+k$(b.reales):''}`})),
+  ...(d.liq_real||[]).filter(q=>q.usd>=50000).map(q=>({t:q.t,h:`<b class="${q.lado=='largos'?'rd':'gr'}">■ liquidaron ${q.lado}</b> ${k$(q.usd)} a ${f(q.px,0)} <span class="mut">${q.fuente}</span>`}))].sort((a,b)=>b.t-a.t).slice(0,25);
+ $('barr').innerHTML=bev.length?bev.map(e=>`<div><span class="mut">${hm(e.t)}</span> ${e.h}</div>`).join(''):'<span class="mut">Ninguna en la última hora</span>';
  $('liq').innerHTML=(d.liq||[]).map(z=>`<div><b style="color:#ff9f40">${z.lado=='cortos'?'↑ cortos':'↓ largos'}</b> ${f(z.px,0)} <span class="mut">(${z.px-d.btc>=0?'+':''}${(z.px-d.btc).toFixed(0)} USD · ${(Math.abs(z.px-d.btc)/(d.sigma*Math.sqrt(Math.max(d.left,.25)))).toFixed(1)}σ de la ronda)</span> ${'▮'.repeat(Math.max(1,Math.round(z.fuerza*8)))}</div>`).join('')||'<span class="mut">—</span>';
  g1(d);g2(d);
  const ev=[...d.fakes.map(e=>({t:e.t,h:`<b class="${e.tipo=='FAKE DOWN'?'rd':'gr'}">${e.tipo}</b> · ${e.d}`})),
   ...d.ballenas.map(b=>({t:b.t,h:`<b class="${b.lado=='compra'?'gr':'rd'}">🐋 ballena ${b.lado}</b> ${b.q} BTC a ${f(b.px,0)}`})),
+  ...(d.barridas||[]).map(b=>({t:b.t,h:`<b style="color:#ff9f40">⚡ barrida de ${b.lado}</b> en ${f(b.px,0)}`})),
   ...d.kalshi_big.map(k=>({t:k.t,h:`<b class="${k.lado=='SÍ'?'gr':'rd'}">💰 apuesta ${k.lado}</b> $${k.usd.toLocaleString()} en Kalshi`}))].sort((a,b)=>b.t-a.t).slice(0,40);
  $('ev').innerHTML=ev.length?ev.map(e=>`<div><span class="mut">${hm(e.t)}</span> ${e.h}</div>`).join(''):'<span class="mut">Sin eventos todavía</span>';
 }

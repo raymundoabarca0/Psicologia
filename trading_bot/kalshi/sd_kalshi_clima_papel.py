@@ -38,6 +38,13 @@ Uso:
   python sd_kalshi_clima_papel.py --una-vez       un solo ciclo
   python sd_kalshi_clima_papel.py --evaluar       resumen: operaciones y modelo vs mercado (puntaje de error)
   python sd_kalshi_clima_papel.py --saldo 100 --reiniciar
+  --sin-telegram   no manda avisos
+  --sin-navegador  no abre la página sola
+
+Página con los datos: se abre sola en http://localhost:8094 (se actualiza cada 15 s).
+
+Telegram: usa el mismo kalshi_config.json del bot de BTC (TG_TOKEN y TG_CHAT) en esta carpeta.
+Avisa cada compra simulada, cada resultado y un resumen diario a las 08:00 de México.
 
 Nada de esto está probado. El mercado también usa estos pronósticos. Primero hay que medir.
 """
@@ -49,7 +56,10 @@ import os
 import random
 import re
 import sys
+import threading
 import time
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import requests
 
@@ -64,7 +74,10 @@ F_PRED = os.path.join(AQUI, "kalshi_clima_predicciones.csv")
 F_EST = os.path.join(AQUI, "kalshi_clima_estado.json")
 F_STOP = os.path.join(AQUI, "DETENER_CLIMA.txt")
 
+F_CFG = os.path.join(AQUI, "kalshi_config.json")   # el mismo del bot de BTC: TG_TOKEN y TG_CHAT
+
 CICLO_MIN = 10
+HORA_RESUMEN_UTC = 14       # resumen diario a las 14 UTC (08:00 de México)
 VENTAJA_MIN = 0.08          # 8 ¢ por contrato: alto a propósito porque el modelo no está calibrado
 PRECIO_MIN, PRECIO_MAX = 0.05, 0.95
 STAKE_PCT = 0.02
@@ -99,7 +112,8 @@ CIUDADES = [
 CACHE_ENS = {}   # estación -> (t, datos)
 CACHE_NWS = {}   # estación -> (t, datos)
 PUNTOS_NWS = {}  # estación -> URL de la cuadrícula del pronóstico oficial
-OPS_CAMPOS = ["hora_utc", "ciudad", "fecha", "ticker", "rango", "lado", "contratos", "precio_prom", "comision", "costo",
+OPS_CAMPOS = ["hora_utc", "ciudad", "fecha", "ticker", "rango", "lado", "contratos", "precio_listado", "precio_prom",
+              "comision", "costo",
               "p_modelo", "p_mercado", "ventaja", "horas_restantes", "obs_max", "ens_media", "ens_sd",
               "estado", "resultado", "pnl", "saldo"]
 PRED_CAMPOS = ["hora_utc", "ciudad", "fecha", "ticker", "tipo", "piso", "techo", "horas_restantes",
@@ -146,11 +160,53 @@ def ahora():
 
 def append_csv(path, campos, fila):
     nuevo = not os.path.exists(path)
+    if not nuevo:                       # archivo de una versión anterior con otras columnas: se migra
+        with open(path, encoding="utf-8", newline="") as f:
+            viejo = list(csv.DictReader(f))
+            cab = viejo and list(viejo[0].keys())
+        if cab and cab != campos:
+            with open(path, "w", newline="", encoding="utf-8") as f:
+                w = csv.DictWriter(f, fieldnames=campos)
+                w.writeheader()
+                for r in viejo:
+                    w.writerow({k: r.get(k, "") for k in campos})
     with open(path, "a", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=campos)
         if nuevo:
             w.writeheader()
         w.writerow({k: fila.get(k, "") for k in campos})
+
+
+def _cfg_telegram():
+    tok, chat = os.getenv("TG_TOKEN", ""), os.getenv("TG_CHAT", "")
+    if os.path.exists(F_CFG):
+        try:
+            with open(F_CFG, encoding="utf-8") as fh:
+                c = json.load(fh)
+            tok = str(c.get("TG_TOKEN") or tok).strip()
+            chat = str(c.get("TG_CHAT") or chat).strip()
+        except Exception as ex:
+            print("No pude leer kalshi_config.json:", ex)
+    if "pon-aqui" in tok or "pon-aqui" in chat:
+        tok = chat = ""
+    return tok, chat
+
+
+TG_TOKEN, TG_CHAT = _cfg_telegram()
+TG_ACTIVO = bool(TG_TOKEN and TG_CHAT) and "--sin-telegram" not in sys.argv
+
+
+def tg(msg):
+    """Manda el mensaje a Telegram (si hay token y chat en kalshi_config.json). Nunca detiene el bot."""
+    if not TG_ACTIVO:
+        return
+    try:
+        r = requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
+                          data={"chat_id": TG_CHAT, "text": "🌡️ CLIMA (papel)\n" + msg}, timeout=10)
+        if r.status_code != 200:
+            print("Telegram no aceptó el mensaje:", r.text[:120])
+    except Exception as ex:
+        print("Telegram no disponible:", str(ex)[:80])
 
 
 def leer_estado(saldo_ini=100.0, reiniciar=False):
@@ -206,6 +262,34 @@ def sesgos(e):
         sd = math.sqrt(sum((x - mu) ** 2 for x in d) / (n - 1)) if n > 1 else None
         out[serie] = (mu * n / (n + 3), n, sd)
     return out
+
+
+def resumen_diario(e):
+    """Una vez al día: saldo, operaciones, calibración por ciudad y sesgo del pronóstico."""
+    hoy = ahora().strftime("%Y-%m-%d")
+    if ahora().hour < HORA_RESUMEN_UTC or e.get("ult_resumen") == hoy:
+        return
+    e["ult_resumen"] = hoy
+    cerradas = []
+    if os.path.exists(F_OPS):
+        cerradas = [r for r in csv.DictReader(open(F_OPS, encoding="utf-8")) if r["estado"] == "cerrada"]
+    pnl = sum(float(r["pnl"]) for r in cerradas)
+    gan = sum(1 for r in cerradas if float(r["pnl"]) > 0)
+    ses = sesgos(e)
+    listas = sum(1 for _, n, _ in ses.values() if n >= DIAS_CALIBRACION)
+    nombres = {c[0]: c[1] for c in CIUDADES}
+    top = sorted(ses.items(), key=lambda kv: -abs(kv[1][0]))[:4]
+    txt = (f"📋 Resumen del día\nSaldo virtual {e['saldo']:.2f} USD (inicio {e['saldo_inicial']:.2f})\n"
+           f"Abiertas {len(e['abiertas'])} · cerradas {len(cerradas)}"
+           + (f" · ganadas {gan} ({gan / len(cerradas):.0%}) · P&L {pnl:+.2f}" if cerradas else "") + "\n"
+           f"Ciudades calibradas {listas}/{len(CIUDADES)} (necesita {DIAS_CALIBRACION} días cada una)")
+    if top:
+        txt += "\nSesgo del pronóstico oficial: " + ", ".join(
+            f"{nombres.get(k, k)} {v[0]:+.1f}° ({v[1]} d)" for k, v in top)
+    if listas == 0:
+        txt += "\nTodavía solo registra predicciones; no opera."
+    print("  " + txt.replace("\n", " | "))
+    tg(txt)
 
 
 def guardar_estado(e):
@@ -453,6 +537,7 @@ def ciclo(e, rng):
     hora_pred = now.strftime("%Y-%m-%d %H")
     log_pred = e["ult_pred"].get("h") != hora_pred
     resumen = []
+    vivo = []
     SES = sesgos(e)
     for c in CIUDADES:
         serie, nombre = c[0], c[1]
@@ -473,8 +558,8 @@ def ciclo(e, rng):
         por_fecha = {}
         for m in ms:
             por_fecha.setdefault(fecha_de(m), []).append(m)
+        ses, n_dias, _ = SES.get(serie, (0.0, 0, None))
         for fecha, mm in sorted(por_fecha.items()):
-            ses, n_dias, _ = SES.get(serie, (0.0, 0, None))
             sims, info = simular(c, fecha, ens, obs, rng, nws, ses)
             if not sims or info["horas_rest"] <= 0:
                 continue
@@ -484,6 +569,11 @@ def ciclo(e, rng):
                 m["_p"] = p
                 yb, ya = fnum(m.get("yes_bid_dollars")), fnum(m.get("yes_ask_dollars"))
                 mid = (yb + ya) / 2 if yb is not None and ya is not None else None
+                vivo.append({"ciudad": nombre, "fecha": fecha.isoformat(), "rango": rango_txt(m), "p": round(p, 3),
+                             "mid": mid, "ya": ya, "yb": yb, "h": round(info["horas_rest"], 1),
+                             "nws": round(info["nws_max"], 1) if info["nws_max"] is not None else None,
+                             "obs": round(info["obs_max"], 1) if info["obs_max"] is not None else None,
+                             "calib": n_dias, "lo": fnum(m.get("floor_strike")) or -999})
                 if log_pred:
                     append_csv(F_PRED, PRED_CAMPOS, {
                         "hora_utc": now.strftime("%Y-%m-%d %H:%M"), "ciudad": nombre, "fecha": fecha.isoformat(),
@@ -548,6 +638,7 @@ def ciclo(e, rng):
                 mid = (yb + ya) / 2 if yb is not None and ya is not None else None
                 op = {"hora_utc": now.strftime("%Y-%m-%d %H:%M"), "ciudad": nombre, "fecha": fecha.isoformat(),
                       "ticker": m["ticker"], "rango": rango_txt(m), "lado": lado, "contratos": n,
+                      "precio_listado": (ya if lado == "SI" else (round(1 - yb, 4) if yb is not None else "")) if ya is not None or yb is not None else "",
                       "precio_prom": round(prom, 4), "comision": com, "costo": round(costo + com, 4),
                       "p_modelo": round(pl, 4), "p_mercado": round(mid if lado == "SI" else 1 - mid, 4) if mid is not None else "",
                       "ventaja": round(pl - prom - fee(prom), 4), "horas_restantes": round(info["horas_rest"], 1),
@@ -560,9 +651,16 @@ def ciclo(e, rng):
                 n_pos += 1
                 print(f"  🟢 COMPRA (papel) {nombre} {fecha} {rango_txt(m)} {lado} ×{n} a {prom:.2f} · "
                       f"modelo {pl:.0%} · ventaja {op['ventaja'] * 100:+.0f}¢ · faltan {info['horas_rest']:.0f} h")
+                tg(f"🟢 COMPRA simulada\n{nombre} {fecha.strftime('%d-%b')}: máxima {rango_txt(m)} → {lado}\n"
+                   f"{n} contratos a {prom:.2f} (costo {costo + com:.2f} USD)\n"
+                   f"Modelo {pl:.0%} vs Kalshi {op['p_mercado'] if op['p_mercado'] != '' else '?'} · ventaja {op['ventaja'] * 100:+.0f}¢\n"
+                   f"Pronóstico oficial {info['nws_max']:.0f}°F · faltan {info['horas_rest']:.0f} h\n"
+                   f"Saldo virtual {e['saldo']:.2f}")
         time.sleep(0.3)
     if log_pred:
         e["ult_pred"]["h"] = hora_pred
+    VIVO["filas"] = vivo
+    VIVO["hora"] = now.strftime("%Y-%m-%d %H:%M UTC")
     return resumen
 
 
@@ -585,6 +683,9 @@ def liquidar(e):
         del e["abiertas"][tk]
         print(f"  {'✅' if gana else '❌'} {op['ciudad']} {op['fecha']} {op['rango']} {op['lado']}: "
               f"{'+' if pnl >= 0 else ''}{pnl:.2f} USD · saldo {e['saldo']:.2f}")
+        tg(f"{'✅ GANÓ' if gana else '❌ PERDIÓ'} (simulado)\n{op['ciudad']} {op['fecha']}: {op['rango']} {op['lado']}\n"
+           f"Máxima real {m.get('expiration_value', '?')}°F\n"
+           f"Resultado {'+' if pnl >= 0 else ''}{pnl:.2f} USD · saldo virtual {e['saldo']:.2f}")
 
 
 # ───────────────────────────── evaluación ─────────────────────────────
@@ -641,6 +742,194 @@ def evaluar():
     print("\nOjo: las filas de un mismo día no son independientes; hacen falta varias semanas para concluir.")
 
 
+# ───────────────────────────── página web ─────────────────────────────
+WEB_PORT = 8094
+VIVO = {"filas": [], "hora": None}
+ESTADO_REF = {}
+
+
+def _leer(path):
+    if not os.path.exists(path):
+        return []
+    with open(path, encoding="utf-8", newline="") as fh:
+        return list(csv.DictReader(fh))
+
+
+def _resultado(real, tipo, piso, techo):
+    piso, techo = fnum(piso), fnum(techo)
+    if tipo == "greater":
+        return real > piso
+    if tipo == "less":
+        return real < techo
+    return piso <= real <= techo
+
+
+def datos_pagina():
+    e = ESTADO_REF.get("e") or leer_estado()
+    ops = _leer(F_OPS)
+    cerr = [r for r in ops if r["estado"] == "cerrada"]
+    n = len(cerr)
+    pnl = sum(float(r["pnl"]) for r in cerr)
+    costo = sum(float(r["costo"]) for r in cerr)
+    pc = [float(r["pnl"]) / max(1, int(r["contratos"])) for r in cerr]
+    mu = sum(pc) / n if n else 0.0
+    sd = math.sqrt(sum((x - mu) ** 2 for x in pc) / (n - 1)) if n > 1 else 0.0
+    dif = sorted(float(r["precio_prom"]) - float(r["precio_listado"]) for r in ops
+                 if r["estado"] == "abierta" and r.get("precio_listado") not in ("", None))
+    curva, acc = [], 0.0
+    for r in cerr:
+        acc += float(r["pnl"])
+        curva.append(round(acc, 2))
+    # modelo vs Kalshi con las máximas reales ya guardadas
+    grupos = {"todo": [0, 0.0, 0.0], "12-30 h": [0, 0.0, 0.0], "< 12 h": [0, 0.0, 0.0], "> 30 h": [0, 0.0, 0.0]}
+    for r in _leer(F_PRED):
+        real = e.get("reales", {}).get(f"{r['ticker'].split('-')[0]}|{r['fecha']}")
+        if real is None or r["mid"] in ("", None):
+            continue
+        y = 1.0 if _resultado(real, r["tipo"], r["piso"], r["techo"]) else 0.0
+        h = float(r["horas_restantes"])
+        g = "> 30 h" if h > 30 else "12-30 h" if h >= 12 else "< 12 h"
+        for k in ("todo", g):
+            grupos[k][0] += 1
+            grupos[k][1] += (float(r["p_modelo"]) - y) ** 2
+            grupos[k][2] += (float(r["mid"]) - y) ** 2
+    brier = [{"g": k, "n": v[0], "modelo": round(v[1] / v[0], 4), "kalshi": round(v[2] / v[0], 4)}
+             for k, v in grupos.items() if v[0]]
+    nombres = {c[0]: c[1] for c in CIUDADES}
+    ses = sesgos(e)
+    calib = [{"ciudad": nombres[c[0]], "n": ses.get(c[0], (0, 0, None))[1],
+              "sesgo": round(ses[c[0]][0], 1) if c[0] in ses else None,
+              "sd": round(ses[c[0]][2], 1) if c[0] in ses and ses[c[0]][2] else None} for c in CIUDADES]
+    # ahora: el rango más probable de cada ciudad y día, y las mayores diferencias con Kalshi
+    filas = VIVO["filas"]
+    top = {}
+    for x in filas:
+        k = (x["ciudad"], x["fecha"])
+        if k not in top or x["p"] > top[k]["p"]:
+            top[k] = x
+    difs = sorted([x for x in filas if x["mid"] is not None], key=lambda x: -abs(x["p"] - x["mid"]))[:12]
+    return {"hora": ahora().strftime("%Y-%m-%d %H:%M:%S UTC"), "ciclo": VIVO["hora"],
+            "saldo": round(e["saldo"], 2), "saldo_ini": e.get("saldo_inicial", 100.0),
+            "n": n, "gan": sum(1 for x in pc if x > 0), "pnl": round(pnl, 2),
+            "roi": round(pnl / costo * 100, 1) if costo else 0.0, "pc": round(mu * 100, 1),
+            "err": round(1.96 * sd / math.sqrt(n) * 100, 1) if n > 1 else None,
+            "dif": round(dif[len(dif) // 2] * 100, 1) if dif else None, "curva": curva,
+            "abiertas": list(e["abiertas"].values()), "ultimas": cerr[-40:][::-1],
+            "brier": brier, "calib": calib, "dias_calib": DIAS_CALIBRACION,
+            "top": sorted(top.values(), key=lambda x: (x["fecha"], x["ciudad"])), "difs": difs,
+            "ventaja_min": VENTAJA_MIN, "dias_reales": len(e.get("reales", {}))}
+
+
+PAGINA = r"""<!doctype html><html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Clima · papel</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--tx:#1b1f24;--mut:#667085;--line:#e4e7ec;--up:#12805c;--dn:#c0362c;--ac:#3b6fd8;--k:#b8541f}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1115;--card:#171a21;--tx:#e6e8eb;--mut:#98a2b3;--line:#262b35;--up:#3fbf8a;--dn:#ef6b5f;--ac:#6f9bff;--k:#e08a4f}}
+body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.45 system-ui,Segoe UI,Roboto,sans-serif}
+main{max-width:1100px;margin:0 auto;padding:16px}
+h1{font-size:20px;margin:0 0 2px}.mut{color:var(--mut)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin:14px 0}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px}
+.k{font-size:13px;font-weight:600}
+.big{font-size:26px;font-weight:700;margin:6px 0 2px;font-variant-numeric:tabular-nums}
+.row{display:flex;justify-content:space-between;gap:8px;font-size:13px;padding:2px 0}
+.up{color:var(--up)}.dn{color:var(--dn)}
+table{width:100%;border-collapse:collapse;font-size:12.5px;font-variant-numeric:tabular-nums}
+th,td{padding:6px 8px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
+th:first-child,td:first-child,th:nth-child(2),td:nth-child(2),th:nth-child(3),td:nth-child(3){text-align:left}
+th{color:var(--mut);font-weight:600}
+.scroll{overflow-x:auto}
+h2{font-size:15px;margin:18px 0 8px}
+svg{width:100%;height:200px;display:block}
+.note{font-size:12px;color:var(--mut);margin-top:6px}
+.bar{height:6px;border-radius:3px;background:var(--line);overflow:hidden;margin-top:3px}.bar i{display:block;height:100%;background:var(--ac)}
+</style></head><body><main>
+<h1>Clima · apuestas simuladas en Kalshi</h1>
+<div class="mut">Temperatura máxima en 16 ciudades. Compra al precio real del libro de Kalshi, con comisión. Sin dinero real. <span id="hora"></span></div>
+<div class="grid" id="tarjetas"></div>
+<div class="card"><div class="k">Ganancia acumulada (USD)</div><svg id="graf" viewBox="0 0 1000 200" preserveAspectRatio="none"></svg>
+<div class="note">Con pocas operaciones el resultado puede ser suerte: mira el margen (±) de la ganancia por contrato.</div></div>
+<h2>¿Quién acierta más: el modelo o Kalshi?</h2>
+<div class="card scroll"><table id="brier"></table><div class="note">Puntaje de error (Brier): menor es mejor. Usa las máximas reales ya publicadas. Si Kalshi gana, el modelo no tiene ventaja.</div></div>
+<h2>Ahora: rango más probable por ciudad</h2><div class="card scroll"><table id="top"></table></div>
+<h2>Mayores diferencias modelo vs Kalshi</h2><div class="card scroll"><table id="difs"></table>
+<div class="note">Una diferencia grande casi siempre es error del modelo (Kalshi ve datos más nuevos). Solo se apuesta si la ciudad ya está calibrada, faltan 13-30 h y la ventaja con el precio del libro es ≥ <span id="vm"></span>¢.</div></div>
+<h2>Calibración por ciudad</h2><div class="card scroll"><table id="calib"></table>
+<div class="note">Sesgo = máxima real − pronóstico oficial. No opera una ciudad hasta tener los días necesarios.</div></div>
+<h2>Abiertas</h2><div class="card scroll"><table id="ab"></table></div>
+<h2>Últimas 40 cerradas</h2><div class="card scroll"><table id="ult"></table></div>
+</main><script>
+const $=id=>document.getElementById(id);
+const f=(v,d=2)=>v==null||v===''?'—':(+v).toFixed(d);
+const sg=v=>v==null?'':(v>0?'up':v<0?'dn':'');
+const pct=v=>v==null||v===''?'—':Math.round(v*100)+'%';
+const tabla=(id,H,filas,vacio)=>{$(id).innerHTML='<tr>'+H.map(h=>`<th>${h}</th>`).join('')+'</tr>'+(filas.length?filas.join(''):`<tr><td colspan="${H.length}" class="mut">${vacio}</td></tr>`)};
+async function load(){
+ let j;try{j=await (await fetch('/api')).json()}catch(e){return}
+ $('hora').textContent='· actualizado '+j.hora+(j.ciclo?' · último ciclo '+j.ciclo:'');$('vm').textContent=Math.round(j.ventaja_min*100);
+ const listas=j.calib.filter(c=>c.n>=j.dias_calib).length;
+ $('tarjetas').innerHTML=`
+ <div class="card"><div class="k">Resultado</div><div class="big ${sg(j.pnl)}">${j.pnl>0?'+':''}${f(j.pnl)} USD</div>
+  <div class="row"><span class="mut">Saldo virtual</span><span>${f(j.saldo)} USD (inicio ${f(j.saldo_ini)})</span></div>
+  <div class="row"><span class="mut">Sobre lo invertido</span><span class="${sg(j.roi)}">${f(j.roi,1)}%</span></div></div>
+ <div class="card"><div class="k">Operaciones</div><div class="big">${j.n}</div>
+  <div class="row"><span class="mut">Ganadas</span><span>${j.gan} (${j.n?Math.round(j.gan/j.n*100):0}%)</span></div>
+  <div class="row"><span class="mut">Abiertas</span><span>${j.abiertas.length}</span></div></div>
+ <div class="card"><div class="k">Por contrato</div><div class="big ${sg(j.pc)}">${j.pc>0?'+':''}${f(j.pc,1)}¢</div>
+  <div class="row"><span class="mut">Margen 95 %</span><span>${j.err!=null?'±'+f(j.err,1)+'¢':'—'}</span></div>
+  <div class="row"><span class="mut">Pagó vs listado (mediana)</span><span>${j.dif==null?'—':(j.dif>0?'+':'')+f(j.dif,1)+'¢'}</span></div></div>
+ <div class="card"><div class="k">Calibración</div><div class="big">${listas}/${j.calib.length}</div>
+  <div class="row"><span class="mut">Ciudades listas para operar</span><span>${j.dias_calib} días c/u</span></div>
+  <div class="row"><span class="mut">Días con resultado real</span><span>${j.dias_reales}</span></div></div>`;
+ const c=[0,...j.curva],mx=Math.max(...c),mn=Math.min(...c),r=(mx-mn)||1,L=Math.max(2,c.length-1),y=v=>190-(v-mn)/r*180;
+ $('graf').innerHTML=`<line x1="0" x2="1000" y1="${y(0)}" y2="${y(0)}" stroke="var(--line)" stroke-width="1.5"/>`+
+  (c.length>1?`<polyline fill="none" stroke="var(--ac)" stroke-width="2.5" vector-effect="non-scaling-stroke" points="${c.map((v,i)=>(i/L*1000).toFixed(1)+','+y(v).toFixed(1)).join(' ')}"/>`:`<text x="500" y="105" text-anchor="middle" fill="currentColor" opacity=".5" font-size="14">Todavía sin operaciones cerradas</text>`);
+ tabla('brier',['Horas para el cierre','Predicciones','Modelo','Kalshi','Gana'],j.brier.map(b=>`<tr><td>${b.g}</td><td>${b.n}</td><td></td><td>${f(b.modelo,4)}</td><td>${f(b.kalshi,4)}</td><td class="${b.modelo<b.kalshi?'up':'dn'}">${b.modelo<b.kalshi?'Modelo':'Kalshi'}</td></tr>`.replace('<td></td>','')),'Faltan días con resultado real (se llena solo)');
+ tabla('top',['Ciudad','Día','Más probable','Faltan','Oficial','Obs. máx','Modelo','Kalshi'],j.top.map(x=>`<tr><td>${x.ciudad}</td><td>${x.fecha.slice(5)}</td><td>${x.rango}</td><td>${f(x.h,0)} h</td><td>${f(x.nws,0)}°</td><td>${f(x.obs,0)}°</td><td>${pct(x.p)}</td><td>${pct(x.mid)}</td></tr>`),'Esperando el primer ciclo');
+ tabla('difs',['Ciudad','Día','Rango','Faltan','Modelo','Kalshi','Diferencia','Calibrada'],j.difs.map(x=>`<tr><td>${x.ciudad}</td><td>${x.fecha.slice(5)}</td><td>${x.rango}</td><td>${f(x.h,0)} h</td><td>${pct(x.p)}</td><td>${pct(x.mid)}</td><td class="${sg(x.p-x.mid)}">${x.p-x.mid>0?'+':''}${Math.round((x.p-x.mid)*100)} pts</td><td>${x.calib>=j.dias_calib?'sí':x.calib+'/'+j.dias_calib}</td></tr>`),'Esperando el primer ciclo');
+ tabla('calib',['Ciudad','Días','Progreso','Sesgo','Error típico'],j.calib.map(x=>`<tr><td>${x.ciudad}</td><td>${x.n}</td><td style="min-width:90px"><div class="bar"><i style="width:${Math.min(100,x.n/j.dias_calib*100)}%"></i></div></td><td>${x.sesgo==null?'—':(x.sesgo>0?'+':'')+f(x.sesgo,1)+'°'}</td><td>${x.sd==null?'—':f(x.sd,1)+'°'}</td></tr>`),'');
+ tabla('ab',['Ciudad','Día','Rango','Lado','Listado','Pagado','Contr.','Costo','Modelo','Ventaja'],j.abiertas.map(o=>`<tr><td>${o.ciudad}</td><td>${o.fecha.slice(5)}</td><td>${o.rango}</td><td>${o.lado}</td><td>${f(o.precio_listado,2)}</td><td>${f(o.precio_prom,3)}</td><td>${o.contratos}</td><td>${f(o.costo)}</td><td>${pct(o.p_modelo)}</td><td class="${sg(o.ventaja)}">${f(o.ventaja*100,1)}¢</td></tr>`),'Ninguna');
+ tabla('ult',['Ciudad','Día','Rango','Lado','Listado','Pagado','Contr.','Resultado','P&L','Saldo'],j.ultimas.map(o=>`<tr><td>${o.ciudad}</td><td>${o.fecha.slice(5)}</td><td>${o.rango}</td><td>${o.lado}</td><td>${f(o.precio_listado,2)}</td><td>${f(o.precio_prom,3)}</td><td>${o.contratos}</td><td>${o.resultado.startsWith('gana')?'✅ ':'❌ '}${o.resultado}</td><td class="${sg(+o.pnl)}">${+o.pnl>0?'+':''}${f(o.pnl)}</td><td>${f(o.saldo)}</td></tr>`),'Todavía no hay operaciones cerradas');
+}
+load();setInterval(load,15000);
+</script></body></html>"""
+
+
+class Web(BaseHTTPRequestHandler):
+    def do_GET(self):
+        try:
+            if self.path.startswith("/api"):
+                body, ct = json.dumps(datos_pagina()).encode(), "application/json"
+            else:
+                body, ct = PAGINA.encode(), "text/html; charset=utf-8"
+        except Exception as ex:
+            body, ct = json.dumps({"error": str(ex)}).encode(), "application/json"
+        self.send_response(200)
+        self.send_header("Content-Type", ct)
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+
+def iniciar_pagina():
+    try:
+        srv = ThreadingHTTPServer(("127.0.0.1", WEB_PORT), Web)
+    except OSError as ex:
+        print(f"No pude abrir la página en el puerto {WEB_PORT}: {ex}")
+        return
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://localhost:{WEB_PORT}"
+    print(f"🌐 Página de datos: {url}")
+    if "--sin-navegador" not in sys.argv:
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+
+
 # ───────────────────────────── principal ─────────────────────────────
 def main():
     if "--evaluar" in sys.argv:
@@ -651,9 +940,19 @@ def main():
         saldo = float(sys.argv[sys.argv.index("--saldo") + 1])
     e = leer_estado(saldo, "--reiniciar" in sys.argv)
     guardar_estado(e)
+    ESTADO_REF["e"] = e
+    if "--una-vez" not in sys.argv:
+        iniciar_pagina()
     rng = random.Random()
     print(f"🌡️  Bot CLIMA en papel (sin dinero) · saldo virtual {e['saldo']:.2f} USD · "
           f"{len(e['abiertas'])} posiciones abiertas · ventaja mínima {VENTAJA_MIN * 100:.0f}¢")
+    if TG_ACTIVO:
+        print("Telegram: activo (kalshi_config.json)")
+        if "--una-vez" not in sys.argv:
+            tg(f"Encendido. Saldo virtual {e['saldo']:.2f} USD · {len(e['abiertas'])} abiertas.\n"
+               "Avisa: compras simuladas, resultados y un resumen diario a las 08:00 de México.")
+    else:
+        print("Telegram: apagado (pon TG_TOKEN y TG_CHAT en kalshi_config.json, el mismo del bot de BTC)")
     while True:
         if os.path.exists(F_STOP):
             print("DETENER_CLIMA.txt encontrado: me detengo.")
@@ -663,6 +962,7 @@ def main():
         try:
             liquidar(e)
             actualizar_reales(e)
+            resumen_diario(e)
             for linea in ciclo(e, rng):
                 print("  " + linea)
         except Exception as ex:

@@ -21,7 +21,7 @@ listado de Kalshi) y en cuanto sale la señal COMPRA YA al precio real del libro
   · NO se conecta a tu cuenta ni manda órdenes. Necesita sd_kalshi_btc15m_real.py en la misma carpeta.
 
 Registro: kalshi_toma_operaciones.csv (precio del listado vs precio pagado, comisión, resultado).
-Uso:  python sd_kalshi_btc15m_toma.py [--saldo 100] [--reiniciar] [--sin-navegador]
+Uso:  python sd_kalshi_btc15m_toma.py [--saldo 100] [--reiniciar] [--sin-navegador] [--red  (para verla en el celular)]
 Página con los datos: se abre sola en http://localhost:8092 (se actualiza cada 10 s).
 Detener: Ctrl+C o crear DETENER_TOMA.txt.
 """
@@ -343,15 +343,34 @@ class Web(BaseHTTPRequestHandler):
         pass
 
 
+def ip_local():
+    """IP de esta compu en la red wifi (para abrir la página desde el celular)."""
+    import socket
+    try:
+        s_ = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s_.connect(("8.8.8.8", 80))      # no manda nada; solo elige la tarjeta de red
+        ip = s_.getsockname()[0]
+        s_.close()
+        return ip
+    except Exception:
+        return "IP-DE-TU-PC"
+
+
 def iniciar_pagina():
     try:
-        srv = ThreadingHTTPServer(("127.0.0.1", WEB_PORT), Web)
+        host = "0.0.0.0" if "--red" in sys.argv else "127.0.0.1"
+        srv = ThreadingHTTPServer((host, WEB_PORT), Web)
     except OSError as e:
         print(f"No pude abrir la página en el puerto {WEB_PORT}: {e}")
         return
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     url = f"http://localhost:{WEB_PORT}"
     print(f"🌐 Página de datos: {url}")
+    if "--red" in sys.argv:
+        print(f"📱 Desde el celular (misma wifi): http://{ip_local()}:{WEB_PORT}"
+              "  · si Windows pregunta por el firewall, permite 'Redes privadas'")
+    else:
+        print("   (para verla en el celular, corre con --red)")
     if "--sin-navegador" not in sys.argv:
         try:
             webbrowser.open(url)

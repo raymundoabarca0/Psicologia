@@ -810,13 +810,30 @@ class Web(BaseHTTPRequestHandler):
         pass
 
 
+def ip_local():
+    """IP de esta compu en la red wifi (para abrir la página desde el celular)."""
+    import socket
+    try:
+        s_ = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s_.connect(("8.8.8.8", 80))      # no manda nada; solo elige la tarjeta de red
+        ip = s_.getsockname()[0]
+        s_.close()
+        return ip
+    except Exception:
+        return "IP-DE-TU-PC"
+
+
 def main():
     host = "0.0.0.0" if "--red" in sys.argv else "127.0.0.1"
     srv = ThreadingHTTPServer((host, PORT), Web)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     url = f"http://localhost:{PORT}"
-    print(f"📟 Panel Kalshi BTC 15m (solo lectura) en {url}" +
-          (" · desde el celular: http://IP-DE-ESTA-PC:8093 (misma red wifi)" if host == "0.0.0.0" else ""))
+    print(f"📟 Panel Kalshi BTC 15m (solo lectura) en {url}")
+    if host == "0.0.0.0":
+        print(f"📱 Desde el celular (misma wifi): http://{ip_local()}:{PORT}"
+              "  · si Windows pregunta por el firewall, permite 'Redes privadas'")
+    else:
+        print("   (para verlo en el celular, corre con --red)")
     if "--sin-navegador" not in sys.argv:
         try:
             webbrowser.open(url)

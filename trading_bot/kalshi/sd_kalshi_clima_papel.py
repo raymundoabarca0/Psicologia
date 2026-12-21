@@ -40,6 +40,7 @@ Uso:
   python sd_kalshi_clima_papel.py --saldo 100 --reiniciar
   --sin-telegram   no manda avisos
   --sin-navegador  no abre la página sola
+  --red            también se puede ver desde el celular (misma wifi)
 
 Página con los datos: se abre sola en http://localhost:8094 (se actualiza cada 15 s).
 
@@ -914,15 +915,34 @@ class Web(BaseHTTPRequestHandler):
         pass
 
 
+def ip_local():
+    """IP de esta compu en la red wifi (para abrir la página desde el celular)."""
+    import socket
+    try:
+        s_ = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s_.connect(("8.8.8.8", 80))      # no manda nada; solo elige la tarjeta de red
+        ip = s_.getsockname()[0]
+        s_.close()
+        return ip
+    except Exception:
+        return "IP-DE-TU-PC"
+
+
 def iniciar_pagina():
     try:
-        srv = ThreadingHTTPServer(("127.0.0.1", WEB_PORT), Web)
+        host = "0.0.0.0" if "--red" in sys.argv else "127.0.0.1"
+        srv = ThreadingHTTPServer((host, WEB_PORT), Web)
     except OSError as ex:
         print(f"No pude abrir la página en el puerto {WEB_PORT}: {ex}")
         return
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     url = f"http://localhost:{WEB_PORT}"
     print(f"🌐 Página de datos: {url}")
+    if "--red" in sys.argv:
+        print(f"📱 Desde el celular (misma wifi): http://{ip_local()}:{WEB_PORT}"
+              "  · si Windows pregunta por el firewall, permite 'Redes privadas'")
+    else:
+        print("   (para verla en el celular, corre con --red)")
     if "--sin-navegador" not in sys.argv:
         try:
             webbrowser.open(url)
